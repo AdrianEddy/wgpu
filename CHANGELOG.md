@@ -57,6 +57,10 @@ Bottom level categories:
 - BREAKING: `wgpu_core::device::resource::Device::get_queue` is no longer public: the queue it returned could be dropped where wgpu holds locks. `Device::queue` returns the queue as the caller's own reference. By @AdrianEddy.
 - BREAKING: `Device::poll` now returns the new `PollError::DeviceLost` when it finds the device lost, instead of panicking. `PollError` is exhaustive, so code that matches it needs the new arm. `wgpu_core::device::WaitIdleError::to_poll_error` now returns a `PollError` for every error, not an `Option`. By @AdrianEddy.
 
+#### Hal
+
+- BREAKING: `wgpu_hal::Surface::configure` and `unconfigure` must now be externally synchronized with `acquire_texture`, `discard_texture` and `Queue::present` of the surface's textures, as wgpu-core does. By @AdrianEddy.
+
 ### Bug Fixes
 
 #### General
@@ -70,6 +74,7 @@ Bottom level categories:
 - A `SurfaceTexture` dropped while its thread unwinds now logs the error of its release instead of reporting it: the default uncaptured error handler panicked, which aborted the process. By @AdrianEddy.
 - Fix `Surface::get_current_texture` racing `Surface::configure` on another thread, which could panic in the backend or present an image of a replaced swapchain: acquiring now holds the surface's lock throughout. A `get_current_texture` that fails because a texture is already acquired no longer takes a texture from the swapchain. By @AdrianEddy.
 - `Queue::write_texture` and `Queue::copy_external_image_to_texture` to a surface texture now submit the write at once: a write left pending could reach the GPU after presenting, discarding or configuring had given the image back or destroyed it. Each such write is now a submission of its own, so batch them, or write to another texture and copy it. By @AdrianEddy.
+- Fix `Queue::present` racing `Surface::configure` or `Surface::get_current_texture` on another thread, which could present an image of a replaced swapchain, or acquire a texture while one was being presented. The texture now stays acquired until it is presented, and one whose presentation fails before reaching the backend is given back. Presenting a texture destroyed with `Texture::destroy` is a `TextureDestroyed` error. By @AdrianEddy.
 - Fix `Device::destroy` deadlocking when another thread drops one of the device's buffers at the same time. By @AdrianEddy.
 - A GPU wait that times out while configuring a surface is now the error `ConfigureSurfaceError::GpuWaitTimeout`, and the surface stays configured, apart from its acquired texture, which is destroyed as when configuring succeeds. Unconfiguring or dropping the surface logs the timeout and carries on. Each panicked, and GL's waits time out after about two seconds. By @AdrianEddy.
 - Fix deadlocks when `Device::on_uncaptured_error` or `Device::set_device_lost_callback` replaces a callback, or `Surface::configure` changes the surface's device, and drops the last reference to application state that calls wgpu when it drops, such as the last `Queue`, or the previous device with its callbacks. They were dropped with a lock held. By @AdrianEddy.
