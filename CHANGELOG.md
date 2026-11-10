@@ -66,6 +66,7 @@ Bottom level categories:
 - Fix a failed `Queue::submit` dropping the work it did not submit with its locks held, and releasing them out of order, which made lock validation panic and could deadlock. By @AdrianEddy.
 - Every call that reports an error, and `Queue::on_submitted_work_done`, now deliver callbacks too, so a device lost callback is called before the call that finds the loss returns. A callback's own wgpu calls deliver the rest of its batch first, so callbacks keep their order. By @AdrianEddy.
 - Fix a presentation clearing a surface texture after a write that another thread recorded while the presentation prepared the texture, which wiped the write. By @AdrianEddy.
+- Fix configuring or dropping a `Surface` while the application still references one of its textures, a view of one, or a bind group using one: their views stayed alive, which the backends forbid ([#4105](https://github.com/gfx-rs/wgpu/issues/4105)). They are now destroyed first. A `SurfaceTexture` dropped while unwinding now destroys its texture too. By @AdrianEddy.
 - Fix `Device::destroy` deadlocking when another thread drops one of the device's buffers at the same time. By @AdrianEddy.
 - A GPU wait that times out while configuring a surface is now the error `ConfigureSurfaceError::GpuWaitTimeout`, and the surface stays configured, apart from its acquired texture, which is destroyed as when configuring succeeds. Unconfiguring or dropping the surface logs the timeout and carries on. Each panicked, and GL's waits time out after about two seconds. By @AdrianEddy.
 - Fix deadlocks when `Device::on_uncaptured_error` or `Device::set_device_lost_callback` replaces a callback, or `Surface::configure` changes the surface's device, and drops the last reference to application state that calls wgpu when it drops, such as the last `Queue`, or the previous device with its callbacks. They were dropped with a lock held. By @AdrianEddy.
@@ -77,6 +78,12 @@ Bottom level categories:
 #### GLES
 
 - Fix a panic in `set_bind_group` with pipeline layouts that hold more than 16 textures or samplers across their stages. Bindings are now numbered separately for render and compute passes, and a binding that no stage of the pass can see takes none. The reported per-stage limits of uniform buffers, storage buffers and storage textures are now capped at 128. By @AdrianEddy.
+
+### Documentation
+
+#### General
+
+- Document that the `as_hal` guard of a buffer, texture, texture view or acceleration structure must not be held across a call on a surface configured for its device, on any thread. By @AdrianEddy.
 
 ## v31.0.1 (2026-12-04)
 
