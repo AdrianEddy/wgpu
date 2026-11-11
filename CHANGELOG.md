@@ -62,6 +62,7 @@ Bottom level categories:
 
 - The noop backend now reports the device type that `NoopBackendOptions::device_type` asks for, instead of always `DeviceType::Cpu`, which stays the default. By @AdrianEddy.
 - Fix `Device::destroy` deadlocking when another thread drops one of the device's buffers at the same time. By @AdrianEddy.
+- A GPU wait that times out while configuring a surface is now the error `ConfigureSurfaceError::GpuWaitTimeout`, and the surface stays configured, apart from its acquired texture, which is destroyed as when configuring succeeds. Unconfiguring or dropping the surface logs the timeout and carries on. Each panicked, and GL's waits time out after about two seconds. By @AdrianEddy.
 
 #### Vulkan
 
