@@ -84,6 +84,10 @@ Bottom level categories:
 
 - Discarding a surface texture now gives its image back: the next `get_current_texture` returns the image again, as a new texture whose contents are not kept. A discarded image stayed acquired until the surface was configured again, leaving the swapchain one image short each time. Fixes [#5723](https://github.com/gfx-rs/wgpu/issues/5723). By @AdrianEddy.
 
+#### Metal
+
+- Honour the timeout of a surface texture acquisition: `CAMetalLayer`'s `nextDrawable` waited indefinitely for a drawable, because the surface's configuration disabled its one-second timeout, although wgpu-core acquires with a timeout of one second. `get_current_texture` can now return `CurrentSurfaceTexture::Timeout` on Metal too. By @AdrianEddy.
+
 #### GLES
 
 - Fix a panic in `set_bind_group` with pipeline layouts that hold more than 16 textures or samplers across their stages. Bindings are now numbered separately for render and compute passes, and a binding that no stage of the pass can see takes none. The reported per-stage limits of uniform buffers, storage buffers and storage textures are now capped at 128. By @AdrianEddy.
