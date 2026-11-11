@@ -96,6 +96,7 @@ Bottom level categories:
 
 #### General
 
+- Document the external synchronization that `wgpu_hal::Surface::configure`, `unconfigure` and `Queue::submit` require since [#10675](https://github.com/gfx-rs/wgpu/pull/10675), and what `wgpu::Surface::configure` waits for and does to an acquired texture, instead of saying that submissions on other threads make it fail. `Surface::get_current_texture` no longer says that configuring with a `SurfaceTexture` alive panics, and `Surface::get_configuration` says that it returns the configuration last passed, even if configuring failed. By @AdrianEddy.
 - Document that the `as_hal` guard of a buffer, texture, texture view or acceleration structure must not be held across a call on a surface configured for its device, on any thread. By @AdrianEddy.
 
 ## v31.0.1 (2026-12-04)
