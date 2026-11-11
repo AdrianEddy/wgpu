@@ -54,6 +54,7 @@ Bottom level categories:
 
 #### General
 
+- BREAKING: `wgpu_core::device::resource::Device::get_queue` is no longer public: the queue it returned could be dropped where wgpu holds locks. `Device::queue` returns the queue as the caller's own reference. By @AdrianEddy.
 - BREAKING: `Device::poll` now returns the new `PollError::DeviceLost` when it finds the device lost, instead of panicking. `PollError` is exhaustive, so code that matches it needs the new arm. `wgpu_core::device::WaitIdleError::to_poll_error` now returns a `PollError` for every error, not an `Option`. By @AdrianEddy.
 
 ### Bug Fixes
@@ -61,6 +62,7 @@ Bottom level categories:
 #### General
 
 - The noop backend now reports the device type that `NoopBackendOptions::device_type` asks for, instead of always `DeviceType::Cpu`, which stays the default. By @AdrianEddy.
+- Call the application's callbacks only when wgpu holds no lock, so that they can call wgpu: a device lost callback, and the mapping callbacks that losing the device aborts, could be called with wgpu's locks held, and one that called wgpu deadlocked. Callbacks are now queued where they arise, and called when a call that delivers them returns: `Device::poll`, `Queue::submit`, `Instance::poll_all`, buffer mapping, unmapping and destruction, surface configuration, acquisition, presentation and discarding, and dropping a queue or a surface. By @AdrianEddy.
 - Fix `Device::destroy` deadlocking when another thread drops one of the device's buffers at the same time. By @AdrianEddy.
 - A GPU wait that times out while configuring a surface is now the error `ConfigureSurfaceError::GpuWaitTimeout`, and the surface stays configured, apart from its acquired texture, which is destroyed as when configuring succeeds. Unconfiguring or dropping the surface logs the timeout and carries on. Each panicked, and GL's waits time out after about two seconds. By @AdrianEddy.
 - Fix deadlocks when `Device::on_uncaptured_error` or `Device::set_device_lost_callback` replaces a callback, or `Surface::configure` changes the surface's device, and drops the last reference to application state that calls wgpu when it drops, such as the last `Queue`, or the previous device with its callbacks. They were dropped with a lock held. By @AdrianEddy.

@@ -22,3 +22,5 @@ mod render_pipeline;
 mod surface;
 mod texture;
 mod trace_rays_indirect;
+#[cfg(not(target_family = "wasm"))] // the callbacks need `wgpu` objects to be `Send`
+mod user_callbacks;
