@@ -42,6 +42,12 @@ Bottom level categories:
 
 ## Unreleased
 
+### Added/New Features
+
+#### Hal
+
+- The noop backend's surfaces can now be configured, and acquire, present and discard textures from a swapchain whose books they keep. Its `Api::Surface`, `Texture` and `SurfaceTexture` are now types of their own, so code that names them through `as_hal::<Noop>` must change. An enabled noop adapter now satisfies `RequestAdapterOptions::compatible_surface`: with the default `device_type`, `request_adapter` returns it when no other adapter is compatible, where it failed with `NotFound`. By @AdrianEddy.
+
 ### Changes
 
 #### General
