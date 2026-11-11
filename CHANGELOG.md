@@ -50,6 +50,10 @@ Bottom level categories:
 
 ### Bug Fixes
 
+#### General
+
+- Fix `Device::destroy` deadlocking when another thread drops one of the device's buffers at the same time. By @AdrianEddy.
+
 #### GLES
 
 - Fix a panic in `set_bind_group` with pipeline layouts that hold more than 16 textures or samplers across their stages. Bindings are now numbered separately for render and compute passes, and a binding that no stage of the pass can see takes none. The reported per-stage limits of uniform buffers, storage buffers and storage textures are now capped at 128. By @AdrianEddy.
