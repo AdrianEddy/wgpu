@@ -48,6 +48,12 @@ Bottom level categories:
 
 - BREAKING: `Device::poll` now returns the new `PollError::DeviceLost` when it finds the device lost, instead of panicking. `PollError` is exhaustive, so code that matches it needs the new arm. `wgpu_core::device::WaitIdleError::to_poll_error` now returns a `PollError` for every error, not an `Option`. By @AdrianEddy.
 
+### Bug Fixes
+
+#### GLES
+
+- Fix a panic in `set_bind_group` with pipeline layouts that hold more than 16 textures or samplers across their stages. Bindings are now numbered separately for render and compute passes, and a binding that no stage of the pass can see takes none. The reported per-stage limits of uniform buffers, storage buffers and storage textures are now capped at 128. By @AdrianEddy.
+
 ## v31.0.1 (2026-12-04)
 
 ### Bug Fixes
