@@ -52,6 +52,7 @@ Bottom level categories:
 
 #### General
 
+- The noop backend now reports the device type that `NoopBackendOptions::device_type` asks for, instead of always `DeviceType::Cpu`, which stays the default. By @AdrianEddy.
 - Fix `Device::destroy` deadlocking when another thread drops one of the device's buffers at the same time. By @AdrianEddy.
 
 #### Vulkan
