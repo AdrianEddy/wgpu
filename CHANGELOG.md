@@ -52,6 +52,7 @@ Bottom level categories:
 - Add `wgpu_hal::vulkan::Queue::queue_lock` and `lock_queue`, the lock that wgpu-hal takes around each command on its queue, for code that submits to the same `VkQueue`, such as FFmpeg or an OpenXR runtime. By @AdrianEddy.
 - Give `wgpu_hal::vulkan::Adapter::device_from_raw` a queue lock of the application's (`DeviceQueue::lock`), which wgpu-hal always takes. Its `QueueLockScope` lets one lock serve every queue of a device, and debug builds catch a holder that calls into wgpu. By @AdrianEddy.
 - Vulkan presents signal fences where the device supports `VK_KHR_swapchain_maintenance1` or `VK_EXT_swapchain_maintenance1`, and a swapchain's teardown waits on them, without the queue lock, instead of for the queue to become idle. `Instance::desired_extensions` now includes the surface maintenance extensions they depend on. By @AdrianEddy.
+- Add `wgpu_hal::Instance::request_adapter` (default `None`), with which a backend can select its adapter for a power preference and `force_fallback_adapter` instead of exposing all of them. wgpu-core's `request_adapter` checks the selection as it checks an enumerated adapter, and enumerates the backend when there is none or it does not suit. DX12 implements it. By @AdrianEddy in [#10011](https://github.com/gfx-rs/wgpu/pull/10011).
 
 ### Changes
 
@@ -69,6 +70,7 @@ Bottom level categories:
   + DeviceQueue::new(family_index, queue_index),
   ```
 - BREAKING: `wgpu_hal::Surface::configure` and `unconfigure` must now be externally synchronized with `acquire_texture`, `discard_texture` and `Queue::present` of the surface's textures, as wgpu-core does. By @AdrianEddy.
+- BREAKING: `wgpu_hal::DynInstance` requires `request_adapter`. By @AdrianEddy in [#10011](https://github.com/gfx-rs/wgpu/pull/10011).
 
 ### Bug Fixes
 
@@ -101,6 +103,10 @@ Bottom level categories:
 #### GLES
 
 - Fix a panic in `set_bind_group` with pipeline layouts that hold more than 16 textures or samplers across their stages. Bindings are now numbered separately for render and compute passes, and a binding that no stage of the pass can see takes none. The reported per-stage limits of uniform buffers, storage buffers and storage textures are now capped at 128. By @AdrianEddy.
+
+### Performance
+
+- `Instance::request_adapter` no longer exposes every DX12 adapter, creating an `ID3D12Device` for each, to select one. A backend can select its adapter from cheap native descriptors (`wgpu_hal::Instance::request_adapter`), and DX12 does: in `IDXGIFactory1::EnumAdapters1` order for `PowerPreference::None`, and by `IDXGIFactory6::EnumAdapterByGpuPreference`, software adapters last, for `LowPower`/`HighPerformance`, it creates devices only up to the first adapter that exposes. Without DXGI 1.6 for a preference, or when that adapter does not suit the request, every adapter is still exposed. On machines with more than one GPU (hybrid-graphics laptops, desktops with an iGPU) this can remove seconds of per-adapter driver initialization from startup. For `LowPower`/`HighPerformance` on DX12, the adapter is now the first that DXGI's GPU-preference order offers, instead of the first of wgpu's device-type ranking: another adapter of the same device type, or, where a per-app GPU preference set in Windows' graphics settings asks for another GPU than the request, an adapter of another device type. `Instance::enumerate_adapters` still exposes every adapter; `wgpu_hal::Telemetry::d3d12_expose_adapter` now reports only the adapters `request_adapter` tries. By @AdrianEddy in [#10011](https://github.com/gfx-rs/wgpu/pull/10011).
 
 ### Documentation
 
