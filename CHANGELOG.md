@@ -102,6 +102,7 @@ Bottom level categories:
 - Tearing a swapchain down now waits for the presenting queue to become idle, not the whole device, whose other queues other code may be using. By @AdrianEddy.
 - Discarding a surface texture now gives its image back: the next `get_current_texture` returns the image again, as a new texture whose contents are not kept. A discarded image stayed acquired until the surface was configured again, leaving the swapchain one image short each time. Fixes [#5723](https://github.com/gfx-rs/wgpu/issues/5723). By @AdrianEddy.
 - Derive each feature from the members of the feature structures that enable it: `TEXTURE_INT64_ATOMIC` read `shaderImageInt64Atomics` after setting it, and the ray tracing, mesh shader, cooperative matrix and subgroup features followed their extensions alone. A device created with `VK_KHR_buffer_device_address` but without `bufferDeviceAddress` no longer allocates memory with device addresses. By @AdrianEddy.
+- Enable `shaderStorageImageArrayDynamicIndexing` for `STORAGE_RESOURCE_BINDING_ARRAY`, and `shaderStorageBufferArrayDynamicIndexing` without `TEXTURE_BINDING_ARRAY`, which a second call overwrote. Texture and storage resource arrays need the dynamic indexing of the descriptors they array; buffer arrays enable uniform buffers' where offered. By @AdrianEddy.
 
 #### Metal
 
