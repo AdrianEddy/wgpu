@@ -106,6 +106,10 @@ Bottom level categories:
 - Fix deadlocks when `Device::on_uncaptured_error` or `Device::set_device_lost_callback` replaces a callback, or `Surface::configure` changes the surface's device, and drops the last reference to application state that calls wgpu when it drops, such as the last `Queue`, or the previous device with its callbacks. They were dropped with a lock held. By @AdrianEddy.
 - Refuse a `CubeArray` texture view on a device without `DownlevelFlags::CUBE_ARRAY_TEXTURES`. By @AdrianEddy.
 
+#### naga
+
+- SPIR-V: declare the `*ArrayDynamicIndexing` and `*ArrayNonUniformIndexing` capabilities that dynamically and non-uniformly indexed binding arrays use (VUID-StandaloneSpirv-*ArrayDynamicIndexing-10127 to -10130, VUID-RuntimeSpirv-*ArrayNonUniformIndexing-10134 to -10137), and decorate `arrayLength`'s access chain `NonUniform`. Users of `spv::Options::capabilities` must allow them; uniform buffer arrays are written without theirs where not allowed. By @AdrianEddy.
+
 #### Vulkan
 
 - Enable `VK_KHR_zero_initialize_workgroup_memory` on devices older than Vulkan 1.3 that support it. Such a device's adapter offered its feature, so Naga zero-initialized workgroup memory natively, but the device was created without the extension or the feature, which `VUID-RuntimeSpirv-shaderZeroInitializeWorkgroupMemory-06372` forbids. By @AdrianEddy.
@@ -129,6 +133,7 @@ Bottom level categories:
 - Convert a `One` swizzle of a depth-stencil view to `A` on every device: `depthStencilSwizzleOneSupport` is part of `maintenance5`, which wgpu-hal does not enable. By @AdrianEddy.
 - Query memory budgets only where the physical device offers `VK_EXT_memory_budget` as well as the device having enabled it, so that the RADV workaround holds for devices created elsewhere. By @AdrianEddy.
 - Refuse to create a swapchain, with a `SurfaceError`, on a device created without `VK_KHR_swapchain` or whose queue family cannot present to the surface (VUID-vkQueuePresentKHR-pSwapchains-01292), instead of panicking or presenting from the wrong family. By @AdrianEddy.
+- Allow Naga the binding-array indexing capabilities of the features a device was created with. By @AdrianEddy.
 
 #### Metal
 
