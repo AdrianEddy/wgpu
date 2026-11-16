@@ -47,6 +47,7 @@ Bottom level categories:
 #### General
 
 - Add `Device::downlevel_capabilities`, against which wgpu validates the device's use. A device created from a raw device may have fewer than its adapter, never more. By @AdrianEddy.
+- Add `Surface::get_capabilities_for_device`: the capabilities against which `Surface::configure` validates a configuration for a device. They are those of the device's adapter, but list no scaling mode for a device created from a raw device without what the modes need (on Vulkan, `swapchainMaintenance1`). By @AdrianEddy.
 - Add `SurfaceConfiguration::scaling_mode` and `SurfaceCapabilities::scaling_modes`: how the presentation engine places a presented texture whose size differs from the surface's, as during a live window resize. `SurfaceScalingMode::Auto`, the default, is the first of `Stretch`, `AspectRatio` (centered) and `OneToOne` (at the top-left corner) that the surface lists, and the platform's own placement where it lists none or refuses the mode chosen when the surface is configured; any other mode must be listed, and is a validation error where the platform refuses it. DXGI swapchains made from a window, DX12's and the Vulkan backend's, list `Stretch` (`DXGI_SCALING_STRETCH`, as before) and `OneToOne` (`DXGI_SCALING_NONE`), and composition swapchains none; a Vulkan swapchain lists the modes that `VkSurfacePresentScalingCapabilitiesKHR` reports for every present mode, on adapters whose devices have `swapchainMaintenance1`, and refuses one for an extent outside the surface's range for scaled presentation; Metal lists `Stretch` and `AspectRatio` (the layer's `contentsGravity`, which every configuration now sets); OpenGL and WebGPU list none. A configuration made as a struct literal needs the new field, `scaling_mode: SurfaceScalingMode::Auto` for the default. See [#10196](https://github.com/gfx-rs/wgpu/issues/10196). By @AdrianEddy.
 
 #### Hal
@@ -66,6 +67,7 @@ Bottom level categories:
 - BREAKING: `wgpu_core::device::resource::Device::get_queue` is no longer public: the queue it returned could be dropped where wgpu holds locks. `Device::queue` returns the queue as the caller's own reference. By @AdrianEddy.
 - BREAKING: `Device::poll` now returns the new `PollError::DeviceLost` when it finds the device lost, instead of panicking. `PollError` is exhaustive, so code that matches it needs the new arm. `wgpu_core::device::WaitIdleError::to_poll_error` now returns a `PollError` for every error, not an `Option`. By @AdrianEddy.
 - BREAKING: `wgpu::custom::DeviceInterface` requires `downlevel_capabilities`. By @AdrianEddy.
+- BREAKING: `wgpu::custom::SurfaceInterface` requires `get_capabilities_for_device`, for `Surface::get_capabilities_for_device`. By @AdrianEddy.
 - `Adapter::create_device_from_hal` validates its descriptor as `request_device` does, against the features and limits the hal device was opened with: requesting others is an error. By @AdrianEddy.
 
 #### Hal
