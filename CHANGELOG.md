@@ -95,6 +95,7 @@ Bottom level categories:
 - BREAKING: `wgpu_hal::SurfaceConfiguration::scaling_mode` and `wgpu_hal::SurfaceCapabilities::scaling_modes`: the scaling mode a surface is configured with, which the backend applies or refuses with `SurfaceError::UnsupportedScalingMode`, and those it lists besides `Auto`. A configuration or capabilities made as a struct literal needs them. By @AdrianEddy.
 - BREAKING: `wgpu_hal::SurfaceConfiguration::background_color` and `wgpu_hal::SurfaceCapabilities::supports_background_color`: the colour of the part of a surface that a presented texture leaves uncovered, which a backend that does not support it refuses, and whether it does. A configuration or capabilities made as a struct literal needs them. By @AdrianEddy.
 - BREAKING: `wgpu_hal::SurfaceCapabilities::auto_keeps_placement`: whether `SurfaceScalingMode::Auto` keeps a placement that the surface already has, as Metal keeps the layer's `contentsGravity`. wgpu-core then configures `Auto` as it is instead of resolving it to a listed mode. By @AdrianEddy.
+- BREAKING: `wgpu_hal::vulkan::Instance::from_raw`'s `instance_api_version` must be below 1.1 for an instance created for Vulkan 1.0, whatever the loader supports, as a physical device takes Vulkan 1.1's properties2 commands only where both versions are 1.1 or later; its `extensions` need not hold `VK_KHR_get_physical_device_properties2`. By @AdrianEddy.
 
 ### Bug Fixes
 
@@ -123,6 +124,7 @@ Bottom level categories:
 
 #### Vulkan
 
+- A physical device of Vulkan 1.1 or later, on an instance created for 1.1 or later, is now inspected with Vulkan 1.1's `vkGetPhysicalDeviceProperties2`, `vkGetPhysicalDeviceFeatures2`, `vkGetPhysicalDeviceMemoryProperties2` and `vkGetPhysicalDeviceFormatProperties2`, as the specification allows only then, instead of only through `VK_KHR_get_physical_device_properties2`, which remains for older physical devices and instances. An instance made without the extension and wrapped with `vulkan::Instance::from_raw` had adapters without every feature, property and limit queried through those commands, and its devices with `VK_EXT_memory_budget` panicked reading their budget. `VK_EXT_memory_budget` is no longer enabled on a physical device without them. By @AdrianEddy.
 - Enable `VK_KHR_zero_initialize_workgroup_memory` on devices older than Vulkan 1.3 that support it. Such a device's adapter offered its feature, so Naga zero-initialized workgroup memory natively, but the device was created without the extension or the feature, which `VUID-RuntimeSpirv-shaderZeroInitializeWorkgroupMemory-06372` forbids. By @AdrianEddy.
 - Tearing a swapchain down now waits for the presenting queue to become idle, not the whole device, whose other queues other code may be using. By @AdrianEddy.
 - Discarding a surface texture now gives its image back: the next `get_current_texture` returns the image again, as a new texture whose contents are not kept. A discarded image stayed acquired until the surface was configured again, leaving the swapchain one image short each time. Fixes [#5723](https://github.com/gfx-rs/wgpu/issues/5723). By @AdrianEddy.
