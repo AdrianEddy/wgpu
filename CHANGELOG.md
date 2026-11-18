@@ -42,6 +42,32 @@ Bottom level categories:
 
 ## Unreleased
 
+### Major changes
+
+#### `SurfaceConfiguration` has new fields `scaling_mode` and `background_color`
+
+`SurfaceConfiguration` has two new fields: `scaling_mode`, how the platform places a presented texture whose size differs from the surface's, and `background_color`, the colour of the part of the surface that the texture leaves uncovered. `SurfaceScalingMode::Auto` and `None` give the platform's own:
+
+```diff
+ wgpu::SurfaceConfiguration {
+     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+     format,
+     color_space: wgpu::SurfaceColorSpace::Auto,
+     width,
+     height,
+     present_mode: wgpu::PresentMode::Fifo,
+     desired_maximum_frame_latency: 2,
+     alpha_mode: wgpu::CompositeAlphaMode::Auto,
++    scaling_mode: wgpu::SurfaceScalingMode::Auto,
++    background_color: None,
+     view_formats: vec![],
+ }
+```
+
+For wgpu-hal users, `wgpu_hal::SurfaceConfiguration` has the same two fields, and `wgpu_hal::SurfaceCapabilities` has `scaling_modes`, `supports_background_color` and `auto_keeps_placement` (see the Hal changes below).
+
+See [#10196](https://github.com/gfx-rs/wgpu/issues/10196). By @AdrianEddy.
+
 ### Added/New Features
 
 #### General
@@ -49,6 +75,7 @@ Bottom level categories:
 - Add `RequestDeviceError::as_core`, the wgpu-core error behind a refused device request, so that a caller can match on the reason (`LimitsExceeded`, `ExperimentalFeaturesNotEnabled`, a lost device, ...), and `wgpu_core::limits::FailedLimit::{name, requested, allowed}`, which say which limit was better than the adapter allows and by how much. By @AdrianEddy.
 - Add `Device::downlevel_capabilities`, against which wgpu validates the device's use. A device created from a raw device may have fewer than its adapter, never more. By @AdrianEddy.
 - Add `SurfaceConfiguration::background_color`: an opaque sRGB colour for the part of a surface that a presented texture leaves uncovered, as with `SurfaceScalingMode::OneToOne` while a window grows, instead of the platform's own; `SurfaceCapabilities::supports_background_color` says where it can be set. DXGI swapchains made from a window, DX12's and the Vulkan backend's, take it (`IDXGISwapChain1::SetBackgroundColor`, given its sRGB-encoded components, with `OneToOne`, the only scaling it affects); other surfaces do not. Both now present with `IDXGISwapChain1::Present1`, with which the colour takes effect. A configuration made as a struct literal needs the new field, `background_color: None` for the platform's own. By @AdrianEddy.
+- Add `NoopBackendOptions::present_scaling`: whether the noop backend's devices can configure a surface with an explicit `SurfaceScalingMode`, as a device created from a raw device may not; `None`, the default, for yes. By @AdrianEddy.
 - Add `Surface::get_capabilities_for_device`: the capabilities against which `Surface::configure` validates a configuration for a device. They are those of the device's adapter, but list no scaling mode for a device created from a raw device without what the modes need (on Vulkan, `swapchainMaintenance1`). By @AdrianEddy.
 - Add `SurfaceConfiguration::scaling_mode` and `SurfaceCapabilities::scaling_modes`: how the presentation engine places a presented texture whose size differs from the surface's, as during a live window resize. `SurfaceScalingMode::Auto`, the default, is the first of `Stretch`, `AspectRatio` (centered) and `OneToOne` (at the top-left corner) that the surface lists, and the platform's own placement where it lists none or refuses the mode chosen when the surface is configured; any other mode must be listed, and is a validation error where the platform refuses it. DXGI swapchains made from a window, DX12's and the Vulkan backend's, list `Stretch` (`DXGI_SCALING_STRETCH`, as before) and `OneToOne` (`DXGI_SCALING_NONE`), and composition swapchains none; a Vulkan swapchain lists the modes that `VkSurfacePresentScalingCapabilitiesKHR` reports for every present mode, on adapters whose devices have `swapchainMaintenance1`, and refuses one for an extent outside the surface's range for scaled presentation; Metal lists `Stretch` and `AspectRatio` (the layer's `contentsGravity`, which only an explicit mode sets: with `Auto` a layer keeps its gravity, also one that the application set); OpenGL and WebGPU list none. A configuration made as a struct literal needs the new field, `scaling_mode: SurfaceScalingMode::Auto` for the default. A change of the window's size may then go unreported: a Vulkan swapchain with a scaling may present the texture scaled instead of answering `Outdated`, as NVIDIA's driver does, and DXGI swapchains, Metal and OpenGL never reported one; configure the surface again when the window's size changes. See [#10196](https://github.com/gfx-rs/wgpu/issues/10196). By @AdrianEddy.
 
