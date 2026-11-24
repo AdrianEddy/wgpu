@@ -157,6 +157,10 @@ See [#10196](https://github.com/gfx-rs/wgpu/issues/10196). By @AdrianEddy.
 
 - SPIR-V: declare the `*ArrayDynamicIndexing` and `*ArrayNonUniformIndexing` capabilities that dynamically and non-uniformly indexed binding arrays use (VUID-StandaloneSpirv-*ArrayDynamicIndexing-10127 to -10130, VUID-RuntimeSpirv-*ArrayNonUniformIndexing-10134 to -10137), and decorate `arrayLength`'s access chain `NonUniform`. Users of `spv::Options::capabilities` must allow them; uniform buffer arrays are written without theirs where not allowed. By @AdrianEddy.
 
+#### DX12
+
+- A texture made with `dx12::Texture::with_plane_slice` names only its own plane's subresources in its resource barriers. Its barriers named every subresource of the resource for its whole range, the other planes included, whose states other textures track, and the first plane's subresources for a part of it. By @AdrianEddy.
+
 #### Vulkan
 
 - A physical device of Vulkan 1.1 or later, on an instance created for 1.1 or later, is now inspected with Vulkan 1.1's `vkGetPhysicalDeviceProperties2`, `vkGetPhysicalDeviceFeatures2`, `vkGetPhysicalDeviceMemoryProperties2` and `vkGetPhysicalDeviceFormatProperties2`, as the specification allows only then, instead of only through `VK_KHR_get_physical_device_properties2`, which remains for older physical devices and instances. An instance made without the extension and wrapped with `vulkan::Instance::from_raw` had adapters without every feature, property and limit queried through those commands, and its devices with `VK_EXT_memory_budget` panicked reading their budget. `VK_EXT_memory_budget` is no longer enabled on a physical device without them. By @AdrianEddy.
