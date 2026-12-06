@@ -9,6 +9,10 @@ keywords.workspace = true
 license.workspace = true
 readme = "../README.md"
 exclude = ["Cargo.lock"]
+# The fork's own: opens cargo's build-script metadata channel, through which
+# `build.rs` publishes the fork's API revision to the build scripts of the
+# crates that depend on `wgpu` (`DEP_WGPU_FORK_API`). No library is linked.
+links = "wgpu-fork"
 
 # Override the workspace's `rust-version` key. `wgpu` and its dependencies
 # have a less strict MSRV, to allow users more leeway in updating their Rust toolchain.

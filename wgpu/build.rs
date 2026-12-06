@@ -94,6 +94,14 @@ fn main() {
         "cargo::rustc-env=WGPU_DOCS_COMMIT={}",
         docs_commit(&manifest_dir)
     );
+
+    // The fork's own: the revision of the API it adds to wgpu's (the Vulkan
+    // queue lock, the raw-device features, the request reasons), which cargo
+    // hands to the build script of every crate that depends on `wgpu` as
+    // `DEP_WGPU_FORK_API` (`links = "wgpu-fork"` in `Cargo.toml`). A crate that
+    // builds against both stock wgpu and the fork reads it to tell them apart:
+    // stock wgpu publishes nothing. Raise it with any change to that API.
+    println!("cargo::metadata=api=1");
 }
 
 /// Best-effort lookup of the commit this build corresponds to, for pinning
