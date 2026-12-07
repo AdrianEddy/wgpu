@@ -812,6 +812,14 @@ impl super::Adapter {
         }
 
         private_caps.set(
+            super::PrivateCapabilities::PARALLEL_SHADER_COMPILE,
+            // Emscripten's one thread cannot wait between polls for a compile to finish.
+            !cfg!(Emscripten)
+                && (extensions.contains("KHR_parallel_shader_compile")
+                    || extensions.contains("GL_KHR_parallel_shader_compile")
+                    || extensions.contains("GL_ARB_parallel_shader_compile")),
+        );
+        private_caps.set(
             super::PrivateCapabilities::BUFFER_ALLOCATION,
             extensions.contains("GL_EXT_buffer_storage")
                 || extensions.contains("GL_ARB_buffer_storage"),
@@ -1148,6 +1156,7 @@ impl super::Adapter {
                     shading_language_version,
                     next_shader_id: Default::default(),
                     program_cache: Default::default(),
+                    linking: Default::default(),
                     es: es_ver.is_some(),
                     max_msaa_samples: max_samples,
                 }),

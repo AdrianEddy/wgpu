@@ -61,6 +61,7 @@ mod pass_ops;
 mod passthrough;
 mod per_vertex;
 mod pipeline;
+mod pipeline_async;
 mod pipeline_cache;
 mod planar_texture;
 mod poll;
@@ -147,6 +148,7 @@ fn all_tests() -> Vec<wgpu_test::GpuTestInitializer> {
     per_vertex::all_tests(&mut tests);
     pipeline_cache::all_tests(&mut tests);
     pipeline::all_tests(&mut tests);
+    pipeline_async::all_tests(&mut tests);
     planar_texture::all_tests(&mut tests);
     poll::all_tests(&mut tests);
     primitive_index::all_tests(&mut tests);

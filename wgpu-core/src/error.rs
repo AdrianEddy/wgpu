@@ -61,6 +61,57 @@ struct InternalErrorSink {
 
 pub struct ErrorSink(Mutex<InternalErrorSink>);
 
+/// The [`Error`](enum@Error) of `source`, met by the call `fn_ident` on the object
+/// `label`, as the device reports it; `None` for a lost device, which is
+/// reported through the device lost callback instead.
+fn error_of(
+    error_type: ErrorType,
+    source: ErrorSource,
+    label: Option<&str>,
+    fn_ident: &'static str,
+) -> Option<Error> {
+    let source: ErrorSource = Box::new(ContextError {
+        fn_ident,
+        source,
+        label: label.unwrap_or_default().to_string(),
+    });
+    Some(match error_type {
+        ErrorType::Internal => {
+            let description = format_error(&*source);
+            Error::Internal {
+                source,
+                description,
+            }
+        }
+        ErrorType::OutOfMemory => Error::OutOfMemory { source },
+        ErrorType::Validation => {
+            let description = format_error(&*source);
+            Error::Validation {
+                source,
+                description,
+            }
+        }
+        ErrorType::DeviceLost => return None,
+    })
+}
+
+/// The [`Error`](enum@Error) the device would report for `source`, met by the call
+/// `fn_ident` on the object `label`, for a call that returns its error
+/// instead of reporting it (such as creating a pipeline asynchronously);
+/// `None` for a lost device.
+pub fn error(
+    source: impl WebGpuError + WasmNotSendSync + 'static,
+    label: Option<&str>,
+    fn_ident: &'static str,
+) -> Option<Error> {
+    error_of(
+        source.webgpu_error_type(),
+        Box::new(source),
+        label,
+        fn_ident,
+    )
+}
+
 impl ErrorSink {
     pub fn new() -> ErrorSink {
         // The mutex is unranked as it's shortlived
@@ -81,33 +132,10 @@ impl ErrorSink {
         // Errors are reported where wgpu-core holds no lock, so that the uncaptured error handler
         // can call wgpu-core.
         crate::lock::assert_no_locks_held();
-        let source: ErrorSource = Box::new(ContextError {
-            fn_ident,
-            source,
-            label: label.unwrap_or_default().to_string(),
-        });
-        let final_error_handling = {
-            let mut sink = self.0.lock();
-            let error = match error_type {
-                ErrorType::Internal => {
-                    let description = format_error(&*source);
-                    Error::Internal {
-                        source,
-                        description,
-                    }
-                }
-                ErrorType::OutOfMemory => Error::OutOfMemory { source },
-                ErrorType::Validation => {
-                    let description = format_error(&*source);
-                    Error::Validation {
-                        source,
-                        description,
-                    }
-                }
-                ErrorType::DeviceLost => return, // will be surfaced via callback
-            };
-            sink.handle_error_or_return_handler(error)
+        let Some(error) = error_of(error_type, source, label, fn_ident) else {
+            return; // will be surfaced via callback
         };
+        let final_error_handling = self.0.lock().handle_error_or_return_handler(error);
 
         if let Some(f) = final_error_handling {
             // If the user has provided their own `uncaptured_handler` callback, invoke it now,

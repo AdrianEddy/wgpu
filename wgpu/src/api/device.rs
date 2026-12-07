@@ -333,6 +333,54 @@ impl Device {
         ComputePipeline { inner: pipeline }
     }
 
+    /// Creates a [`RenderPipeline`] without blocking on its compilation, as
+    /// [`GPUDevice.createRenderPipelineAsync`] does: it resolves once the
+    /// pipeline can be used without waiting for it.
+    ///
+    /// On WebGPU the browser compiles the pipeline away from the page's
+    /// threads, and several in parallel. Elsewhere the pipeline is created
+    /// as [`Self::create_render_pipeline`] creates it, and the future is
+    /// ready at once.
+    ///
+    /// The error the creation meets is the future's, and is not reported
+    /// to the device: no [error scope](Self::push_error_scope) and no
+    /// [uncaptured error handler](Self::on_uncaptured_error) sees it. On a
+    /// lost device the pipeline is created invalid, as
+    /// [`Self::create_render_pipeline`] creates it.
+    ///
+    /// [`GPUDevice.createRenderPipelineAsync`]: https://www.w3.org/TR/webgpu/#dom-gpudevice-createrenderpipelineasync
+    pub fn create_render_pipeline_async(
+        &self,
+        desc: &RenderPipelineDescriptor<'_>,
+    ) -> impl Future<Output = Result<RenderPipeline, Error>> + WasmNotSend + 'static {
+        let pipeline = self.inner.create_render_pipeline_async(desc);
+        async move { pipeline.await.map(|inner| RenderPipeline { inner }) }
+    }
+
+    /// Creates a [`ComputePipeline`] without blocking on its compilation, as
+    /// [`GPUDevice.createComputePipelineAsync`] does: it resolves once the
+    /// pipeline can be used without waiting for it.
+    ///
+    /// On WebGPU the browser compiles the pipeline away from the page's
+    /// threads, and several in parallel. Elsewhere the pipeline is created
+    /// as [`Self::create_compute_pipeline`] creates it, and the future is
+    /// ready at once.
+    ///
+    /// The error the creation meets is the future's, and is not reported
+    /// to the device: no [error scope](Self::push_error_scope) and no
+    /// [uncaptured error handler](Self::on_uncaptured_error) sees it. On a
+    /// lost device the pipeline is created invalid, as
+    /// [`Self::create_compute_pipeline`] creates it.
+    ///
+    /// [`GPUDevice.createComputePipelineAsync`]: https://www.w3.org/TR/webgpu/#dom-gpudevice-createcomputepipelineasync
+    pub fn create_compute_pipeline_async(
+        &self,
+        desc: &ComputePipelineDescriptor<'_>,
+    ) -> impl Future<Output = Result<ComputePipeline, Error>> + WasmNotSend + 'static {
+        let pipeline = self.inner.create_compute_pipeline_async(desc);
+        async move { pipeline.await.map(|inner| ComputePipeline { inner }) }
+    }
+
     /// Creates a [`RayTracingPipeline`].
     #[must_use]
     pub fn create_ray_tracing_pipeline(

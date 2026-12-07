@@ -235,12 +235,17 @@ impl super::CommandEncoder {
     fn set_pipeline_inner(&mut self, inner: &super::PipelineInner) {
         self.cmd_buffer.commands.push(C::SetProgram(inner.program));
 
+        let link = inner.link.lock();
+        let super::Link::Linked(linked) = &*link else {
+            panic!("a pipeline is set only once its program is linked");
+        };
         self.state
             .first_instance_location
-            .clone_from(&inner.first_instance_location);
+            .clone_from(&linked.first_instance_location);
         self.state
             .immediates_descs
-            .clone_from(&inner.immediates_descs);
+            .clone_from(&linked.immediates_descs);
+        drop(link);
 
         // rebind textures, if needed
         let mut dirty_textures = 0u32;

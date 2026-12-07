@@ -4630,7 +4630,7 @@ impl Device {
     ) -> Arc<pipeline::ComputePipeline> {
         profiling::scope!("Device::create_compute_pipeline");
         let compute_pipeline = self
-            .create_compute_pipeline_or_error_inner(desc.clone())
+            .create_compute_pipeline_or_error_inner(desc.clone(), false)
             .unwrap_or_else(|err| {
                 if let pipeline::CreatePipelineError::Internal { stage, ref message } = err {
                     log::error!("Shader translation error for stage {stage:?}: {message}");
@@ -4669,8 +4669,40 @@ impl Device {
         self: &Arc<Self>,
         desc: pipeline::ComputePipelineDescriptor,
     ) -> Result<Arc<pipeline::ComputePipeline>, pipeline::CreatePipelineError> {
+        self.compute_pipeline_or_error(desc, false)
+    }
+
+    /// [`Self::create_compute_pipeline_or_error`], leaving the pipeline's compile to go on
+    /// away from this thread where the backend can (`hal::Device::create_compute_pipeline_deferred`):
+    /// use the pipeline once [`Self::finish_compute_pipeline`] gives `Some(Ok(()))`.
+    pub fn create_compute_pipeline_deferred(
+        self: &Arc<Self>,
+        desc: pipeline::ComputePipelineDescriptor,
+    ) -> Result<Arc<pipeline::ComputePipeline>, pipeline::CreatePipelineError> {
+        self.compute_pipeline_or_error(desc, true)
+    }
+
+    /// For a pipeline [`Self::create_compute_pipeline_deferred`] created: `None` while its
+    /// compile goes on, else whether it compiled. An invalid pipeline (made on a lost
+    /// device) has nothing to finish.
+    pub fn finish_compute_pipeline(
+        &self,
+        pipeline: &pipeline::ComputePipeline,
+    ) -> Option<Result<(), pipeline::CreatePipelineError>> {
+        let Ok(raw) = pipeline.raw() else {
+            return Some(Ok(()));
+        };
+        unsafe { self.raw().finish_compute_pipeline(raw) }
+            .map(|finished| finished.map_err(|error| self.handle_hal_pipeline_error(error)))
+    }
+
+    fn compute_pipeline_or_error(
+        self: &Arc<Self>,
+        desc: pipeline::ComputePipelineDescriptor,
+        deferred: bool,
+    ) -> Result<Arc<pipeline::ComputePipeline>, pipeline::CreatePipelineError> {
         let label = desc.label.to_string();
-        match self.create_compute_pipeline_or_error_inner(desc) {
+        match self.create_compute_pipeline_or_error_inner(desc, deferred) {
             Err(err) if err.webgpu_error_type() == wgt::error::ErrorType::DeviceLost => {
                 Ok(pipeline::ComputePipeline::invalid(self.clone(), label))
             }
@@ -4681,6 +4713,7 @@ impl Device {
     fn create_compute_pipeline_or_error_inner(
         self: &Arc<Self>,
         desc: pipeline::ComputePipelineDescriptor,
+        deferred: bool,
     ) -> Result<Arc<pipeline::ComputePipeline>, pipeline::CreatePipelineError> {
         self.check_is_valid()?;
 
@@ -4741,8 +4774,14 @@ impl Device {
             cache: cache.as_ref().map(|it| it.raw()).transpose()?,
         };
 
-        let raw = unsafe { self.raw().create_compute_pipeline(&pipeline_desc) }
-            .map_err(|error| self.handle_hal_pipeline_error(error))?;
+        let raw = unsafe {
+            if deferred {
+                self.raw().create_compute_pipeline_deferred(&pipeline_desc)
+            } else {
+                self.raw().create_compute_pipeline(&pipeline_desc)
+            }
+        }
+        .map_err(|error| self.handle_hal_pipeline_error(error))?;
         drop(compute_stage);
 
         let pipeline = pipeline::ComputePipeline {
@@ -4786,7 +4825,7 @@ impl Device {
         profiling::scope!("Device::create_render_pipeline");
 
         let render_pipeline = self
-            .create_render_pipeline_or_error_inner(desc.clone())
+            .create_render_pipeline_or_error_inner(desc.clone(), false)
             .unwrap_or_else(|err| {
                 if let pipeline::CreatePipelineError::Internal { stage, ref message } = err {
                     log::error!("Shader translation error for stage {stage:?}: {message}");
@@ -4819,8 +4858,40 @@ impl Device {
         self: &Arc<Self>,
         desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
     ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreatePipelineError> {
+        self.render_pipeline_or_error(desc, false)
+    }
+
+    /// [`Self::create_render_pipeline_or_error`], leaving the pipeline's compile to go on
+    /// away from this thread where the backend can (`hal::Device::create_render_pipeline_deferred`):
+    /// use the pipeline once [`Self::finish_render_pipeline`] gives `Some(Ok(()))`.
+    pub fn create_render_pipeline_deferred(
+        self: &Arc<Self>,
+        desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+    ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreatePipelineError> {
+        self.render_pipeline_or_error(desc, true)
+    }
+
+    /// For a pipeline [`Self::create_render_pipeline_deferred`] created: `None` while its
+    /// compile goes on, else whether it compiled. An invalid pipeline (made on a lost
+    /// device) has nothing to finish.
+    pub fn finish_render_pipeline(
+        &self,
+        pipeline: &pipeline::RenderPipeline,
+    ) -> Option<Result<(), pipeline::CreatePipelineError>> {
+        let Ok(raw) = pipeline.raw() else {
+            return Some(Ok(()));
+        };
+        unsafe { self.raw().finish_render_pipeline(raw) }
+            .map(|finished| finished.map_err(|error| self.handle_hal_pipeline_error(error)))
+    }
+
+    fn render_pipeline_or_error(
+        self: &Arc<Self>,
+        desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+        deferred: bool,
+    ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreatePipelineError> {
         let label = desc.label.to_string();
-        match self.create_render_pipeline_or_error_inner(desc) {
+        match self.create_render_pipeline_or_error_inner(desc, deferred) {
             Err(e) if e.webgpu_error_type() == wgt::error::ErrorType::DeviceLost => Ok(
                 pipeline::RenderPipeline::invalid(self.clone(), label.to_string()),
             ),
@@ -4831,6 +4902,7 @@ impl Device {
     fn create_render_pipeline_or_error_inner(
         self: &Arc<Self>,
         desc: pipeline::ResolvedGeneralRenderPipelineDescriptor,
+        deferred: bool,
     ) -> Result<Arc<pipeline::RenderPipeline>, pipeline::CreatePipelineError> {
         use wgt::TextureFormatFeatureFlags as Tfff;
 
@@ -5441,8 +5513,14 @@ impl Device {
                 multiview_mask: desc.multiview_mask,
                 cache: cache.as_ref().map(|it| it.raw()).transpose()?,
             };
-            unsafe { self.raw().create_render_pipeline(&pipeline_desc) }
-                .map_err(|err| self.handle_hal_pipeline_error(err))?
+            unsafe {
+                if deferred {
+                    self.raw().create_render_pipeline_deferred(&pipeline_desc)
+                } else {
+                    self.raw().create_render_pipeline(&pipeline_desc)
+                }
+            }
+            .map_err(|err| self.handle_hal_pipeline_error(err))?
         };
         drop((vertex_stage, task_stage, mesh_stage, fragment_stage));
 

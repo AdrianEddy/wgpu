@@ -274,6 +274,9 @@ bitflags::bitflags! {
         /// Supports explicit DRM format modifiers via `EGL_EXT_image_dma_buf_import_modifiers`.
         #[cfg(all(unix, native))]
         const EGL_IMAGE_DMA_BUF_IMPORT_MODIFIERS = 1 << 22;
+        /// Supports `KHR_parallel_shader_compile` (or `ARB_parallel_shader_compile`): a program
+        /// compiles and links away from the calling thread, and its completion can be polled.
+        const PARALLEL_SHADER_COMPILE = 1 << 23;
     }
 }
 
@@ -322,6 +325,10 @@ struct AdapterShared {
     shading_language_version: naga::back::glsl::Version,
     next_shader_id: AtomicU32,
     program_cache: Mutex<ProgramCache>,
+    /// The programs that may still be linking in parallel, in the order their links started. A
+    /// link is finished only once they all are done: a query that waits for the link's results
+    /// waits for every command the context holds before it, the other links' included.
+    linking: Mutex<Vec<glow::Program>>,
     es: bool,
 
     /// Result of `gl.get_parameter_i32(glow::MAX_SAMPLES)`.
@@ -343,6 +350,7 @@ impl fmt::Debug for AdapterShared {
             shading_language_version,
             next_shader_id,
             program_cache: _,
+            linking: _,
             es,
             max_msaa_samples,
         } = self;
@@ -794,10 +802,42 @@ type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
 struct PipelineInner {
     program: glow::Program,
     sampler_map: SamplerBindMap,
+    clip_distance_count: u32,
+    /// The program's link: finished when the program is created, or, for a program linked in
+    /// parallel (`Device::create_render_pipeline_deferred`), when
+    /// `Device::finish_render_pipeline` finds it done.
+    link: Mutex<Link>,
+}
+
+/// A program's link.
+#[derive(Debug)]
+enum Link {
+    /// Under way: what finishing it needs.
+    Linking(Linking),
+    Linked(Linked),
+    Failed(crate::PipelineError),
+}
+
+/// What a program's link gives: the uniforms the program is driven through.
+#[derive(Debug)]
+struct Linked {
     first_instance_location: Option<glow::UniformLocation>,
     immediates_descs: ArrayVec<ImmediateDesc, MAX_IMMEDIATES_COMMANDS>,
-    clip_distance_count: u32,
 }
+
+/// A program whose link is under way, and what finishing it needs.
+#[derive(Debug)]
+struct Linking {
+    stages: wgt::ShaderStages,
+    /// Its shaders and their stages, kept for their logs should the link fail.
+    shaders: ArrayVec<(glow::Shader, wgt::ShaderStages), { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+    name_binding_map: NameBindingMap,
+    immediates_items:
+        ArrayVec<Vec<naga::back::glsl::ImmediateItem>, { crate::MAX_CONCURRENT_SHADER_STAGES }>,
+}
+
+/// The binding register and slot of each resource name a program's GLSL declares.
+type NameBindingMap = FastHashMap<String, (BindingRegister, u8)>;
 
 #[cfg(send_sync)]
 unsafe impl Sync for PipelineInner {}

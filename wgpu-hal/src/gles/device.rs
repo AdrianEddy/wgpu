@@ -12,7 +12,6 @@ use core::{cmp::max, convert::TryInto, num::NonZeroU32, ptr, sync::atomic::Order
 
 use arrayvec::ArrayVec;
 use glow::HasContext;
-use naga::FastHashMap;
 use wgpu_sync::Mutex;
 
 use super::{conv, PrivateCapabilities};
@@ -65,7 +64,7 @@ type ShaderStage<'a> = (
     naga::ShaderStage,
     &'a crate::ProgrammableStage<'a, super::ShaderModule>,
 );
-type NameBindingMap = FastHashMap<String, (super::BindingRegister, u8)>;
+use super::NameBindingMap;
 
 /// The bindings of a pipeline layout, numbered by [`number_bindings`].
 pub(super) struct NumberedBindings {
@@ -726,11 +725,15 @@ impl super::Device {
         }
     }
 
+    /// A shader of `shader`'s source, compiled: checked at once, or, with `parallel`, left to
+    /// compile away from this thread and checked when its program's link is finished
+    /// ([`Self::finish_program`]).
     unsafe fn compile_shader(
         gl: &glow::Context,
         shader: &str,
         naga_stage: naga::ShaderStage,
         #[cfg_attr(target_family = "wasm", allow(unused))] label: Option<&str>,
+        parallel: bool,
     ) -> Result<glow::Shader, crate::PipelineError> {
         let target = match naga_stage {
             naga::ShaderStage::Vertex => glow::VERTEX_SHADER,
@@ -755,6 +758,9 @@ impl super::Device {
         unsafe { gl.compile_shader(raw) };
 
         log::debug!("\tCompiled shader {raw:?}");
+        if parallel {
+            return Ok(raw);
+        }
 
         let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
         let msg = unsafe { gl.get_shader_info_log(raw) };
@@ -779,6 +785,7 @@ impl super::Device {
         stage: &crate::ProgrammableStage<super::ShaderModule>,
         context: CompilationContext,
         program: glow::Program,
+        parallel: bool,
     ) -> Result<glow::Shader, crate::PipelineError> {
         let source = 'outer: {
             use naga::back::glsl;
@@ -877,9 +884,18 @@ impl super::Device {
             Cow::Owned(output)
         };
 
-        unsafe { Self::compile_shader(gl, &source, naga_stage, stage.module.label.as_deref()) }
+        unsafe {
+            Self::compile_shader(
+                gl,
+                &source,
+                naga_stage,
+                stage.module.label.as_deref(),
+                parallel,
+            )
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn create_pipeline<'a>(
         &self,
         gl: &glow::Context,
@@ -888,7 +904,13 @@ impl super::Device {
         layout: &super::PipelineLayout,
         #[cfg_attr(target_family = "wasm", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
+        deferred: bool,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
+        let parallel = deferred
+            && self
+                .shared
+                .private_caps
+                .contains(PrivateCapabilities::PARALLEL_SHADER_COMPILE);
         let mut program_stages = ArrayVec::new();
         let group_to_binding_to_slot = layout
             .group_infos
@@ -930,11 +952,24 @@ impl super::Device {
                     multiview_mask,
                     self.shared.shading_language_version,
                     self.shared.private_caps,
+                    parallel,
                 )
             })
             .to_owned()?;
         drop(guard);
 
+        // A program linking in parallel is finished later (and is among the links under way
+        // until then); any other waits for its link here, the cache's included.
+        if parallel {
+            let mut linking = self.shared.linking.lock();
+            if matches!(*program.link.lock(), super::Link::Linking(_))
+                && !linking.contains(&program.program)
+            {
+                linking.push(program.program);
+            }
+        } else {
+            unsafe { Self::finish_program(gl, &program, self.shared.private_caps) }?;
+        }
         Ok(program)
     }
 
@@ -958,7 +993,8 @@ impl super::Device {
         #[cfg_attr(target_family = "wasm", allow(unused))] label: Option<&str>,
         multiview_mask: Option<NonZeroU32>,
         glsl_version: naga::back::glsl::Version,
-        private_caps: PrivateCapabilities,
+        #[cfg_attr(target_family = "wasm", allow(unused))] private_caps: PrivateCapabilities,
+        parallel: bool,
     ) -> Result<Arc<super::PipelineInner>, crate::PipelineError> {
         let glsl_version = match glsl_version {
             naga::back::glsl::Version::Embedded { version, .. } => format!("{version} es"),
@@ -996,8 +1032,8 @@ impl super::Device {
                 clip_distance_count: &mut clip_distance_count,
             };
 
-            let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
-            shaders_to_delete.push(shader);
+            let shader = Self::create_shader(gl, naga_stage, stage, context, program, parallel)?;
+            shaders_to_delete.push((shader, map_naga_stage(naga_stage)));
         }
 
         // Create empty fragment shader if only vertex shader is present
@@ -1010,27 +1046,101 @@ impl super::Device {
                     &shader_src,
                     naga::ShaderStage::Fragment,
                     Some("(wgpu internal) dummy fragment shader"),
+                    parallel,
                 )
             }?;
-            shaders_to_delete.push(shader);
+            shaders_to_delete.push((shader, wgt::ShaderStages::FRAGMENT));
         }
 
-        for &shader in shaders_to_delete.iter() {
+        for &(shader, _) in shaders_to_delete.iter() {
             unsafe { gl.attach_shader(program, shader) };
         }
         unsafe { gl.link_program(program) };
+        log::debug!("\tLinking program {program:?}");
 
-        for shader in shaders_to_delete {
-            unsafe { gl.delete_shader(shader) };
-        }
+        Ok(Arc::new(super::PipelineInner {
+            program,
+            sampler_map,
+            clip_distance_count,
+            link: Mutex::new(super::Link::Linking(super::Linking {
+                stages: has_stages,
+                shaders: shaders_to_delete,
+                name_binding_map,
+                immediates_items,
+            })),
+        }))
+    }
 
-        log::debug!("\tLinked program {program:?}");
+    /// Finish `inner`'s link, waiting for it if it is under way: its uniforms read, or the
+    /// error it met. A finished link gives what it gave.
+    unsafe fn finish_program(
+        gl: &glow::Context,
+        inner: &super::PipelineInner,
+        private_caps: PrivateCapabilities,
+    ) -> Result<(), crate::PipelineError> {
+        let mut link = inner.link.lock();
+        // The link under way, taken out; its outcome is put in its place below.
+        let linking = match core::mem::replace(
+            &mut *link,
+            super::Link::Failed(crate::DeviceError::Lost.into()),
+        ) {
+            super::Link::Linking(linking) => linking,
+            finished => {
+                let result = match &finished {
+                    super::Link::Failed(error) => Err(error.clone()),
+                    _ => Ok(()),
+                };
+                *link = finished;
+                return result;
+            }
+        };
+        let (finished, result) =
+            match unsafe { Self::link_program(gl, inner.program, linking, private_caps) } {
+                Ok(linked) => (super::Link::Linked(linked), Ok(())),
+                Err(error) => (super::Link::Failed(error.clone()), Err(error)),
+            };
+        *link = finished;
+        result
+    }
+
+    /// `program`'s link, checked once it is done: its uniforms, or the error it met — a
+    /// shader's, whose compile failed, or the link's.
+    unsafe fn link_program(
+        gl: &glow::Context,
+        program: glow::Program,
+        linking: super::Linking,
+        private_caps: PrivateCapabilities,
+    ) -> Result<super::Linked, crate::PipelineError> {
+        let super::Linking {
+            stages: has_stages,
+            shaders,
+            name_binding_map,
+            immediates_items,
+        } = linking;
 
         let linked_ok = unsafe { gl.get_program_link_status(program) };
         let msg = unsafe { gl.get_program_info_log(program) };
         if !linked_ok {
-            return Err(crate::PipelineError::Linkage(has_stages, msg));
+            // A shader that did not compile says why, at its stage.
+            let failed = shaders.iter().find_map(|&(shader, stage)| {
+                (!unsafe { gl.get_shader_compile_status(shader) })
+                    .then(|| (stage, unsafe { gl.get_shader_info_log(shader) }))
+            });
+            for (shader, _) in shaders {
+                unsafe { gl.delete_shader(shader) };
+            }
+            return Err(match failed {
+                Some((stage, log)) => {
+                    log::error!("\tShader compilation failed: {log}");
+                    crate::PipelineError::Linkage(stage, log)
+                }
+                None => crate::PipelineError::Linkage(has_stages, msg),
+            });
         }
+        for (shader, _) in shaders {
+            unsafe { gl.delete_shader(shader) };
+        }
+        log::debug!("\tLinked program {program:?}");
         if !msg.is_empty() {
             log::debug!("\tLink message: {msg}");
         }
@@ -1093,13 +1203,174 @@ impl super::Device {
             None
         };
 
-        Ok(Arc::new(super::PipelineInner {
-            program,
-            sampler_map,
+        Ok(super::Linked {
             first_instance_location,
             immediates_descs: uniforms,
-            clip_distance_count,
-        }))
+        })
+    }
+
+    /// The outcome of `inner`'s link once it is done — and every other link in parallel, so
+    /// that finishing it waits for none: `None` while they go on
+    /// (`Device::finish_render_pipeline`).
+    unsafe fn finish(
+        &self,
+        inner: &super::PipelineInner,
+    ) -> Option<Result<(), crate::PipelineError>> {
+        match &*inner.link.lock() {
+            super::Link::Linked(_) => return Some(Ok(())),
+            super::Link::Failed(error) => return Some(Err(error.clone())),
+            super::Link::Linking(_) => {}
+        }
+        let gl = &self.shared.context.lock();
+        let private_caps = self.shared.private_caps;
+        if private_caps.contains(PrivateCapabilities::PARALLEL_SHADER_COMPILE) {
+            // The links found done leave the list, the earliest first, so each is asked after
+            // once it is.
+            let mut linking = self.shared.linking.lock();
+            while let Some(&program) = linking.first() {
+                if !unsafe { gl.get_program_completion_status(program) } {
+                    return None;
+                }
+                linking.remove(0);
+            }
+        }
+        let finished = unsafe { Self::finish_program(gl, inner, private_caps) };
+        self.shared
+            .linking
+            .lock()
+            .retain(|&program| program != inner.program);
+        Some(finished)
+    }
+
+    /// A render pipeline of `desc`: its program linked in parallel, finished later, when
+    /// `deferred` (and the context links in parallel).
+    unsafe fn render_pipeline(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<
+            super::PipelineLayout,
+            super::ShaderModule,
+            super::PipelineCache,
+        >,
+        deferred: bool,
+    ) -> Result<super::RenderPipeline, crate::PipelineError> {
+        let (vertex_stage, vertex_buffers) = match &desc.vertex_processor {
+            crate::VertexProcessor::Standard {
+                vertex_buffers,
+                ref vertex_stage,
+            } => (vertex_stage, vertex_buffers),
+            crate::VertexProcessor::Mesh { .. } => unreachable!(),
+        };
+        let gl = &self.shared.context.lock();
+        let mut shaders = ArrayVec::new();
+        shaders.push((naga::ShaderStage::Vertex, vertex_stage));
+        if let Some(ref fs) = desc.fragment_stage {
+            shaders.push((naga::ShaderStage::Fragment, fs));
+        }
+        let inner = unsafe {
+            self.create_pipeline(
+                gl,
+                super::PassKind::Render,
+                shaders,
+                desc.layout,
+                desc.label,
+                desc.multiview_mask,
+                deferred,
+            )
+        }?;
+
+        let (vertex_buffers, vertex_attributes) = {
+            let mut buffers = Vec::new();
+            let mut attributes = Vec::new();
+            for (index, vb_layout) in vertex_buffers.iter().enumerate() {
+                let vb_desc = if let Some(vb_layout) = vb_layout {
+                    for vat in vb_layout.attributes.iter() {
+                        let format_desc = conv::describe_vertex_format(vat.format);
+                        attributes.push(super::AttributeDesc {
+                            location: vat.shader_location,
+                            offset: vat.offset as u32,
+                            buffer_index: index as u32,
+                            format_desc,
+                        });
+                    }
+                    Some(super::VertexBufferDesc {
+                        step: vb_layout.step_mode,
+                        stride: vb_layout.array_stride as u32,
+                    })
+                } else {
+                    None
+                };
+                buffers.push(vb_desc);
+            }
+            (buffers.into_boxed_slice(), attributes.into_boxed_slice())
+        };
+
+        let color_targets = {
+            let mut targets = Vec::new();
+            for ct in desc.color_targets.iter().filter_map(|at| at.as_ref()) {
+                targets.push(super::ColorTargetDesc {
+                    mask: ct.write_mask,
+                    blend: ct.blend.as_ref().map(conv::map_blend),
+                });
+            }
+            //Note: if any of the states are different, and `INDEPENDENT_BLEND` flag
+            // is not exposed, then this pipeline will not bind correctly.
+            targets.into_boxed_slice()
+        };
+
+        self.counters.render_pipelines.add(1);
+
+        Ok(super::RenderPipeline {
+            inner,
+            primitive: desc.primitive,
+            vertex_buffers,
+            vertex_attributes,
+            color_targets,
+            depth: desc.depth_stencil.as_ref().map(|ds| super::DepthState {
+                function: conv::map_compare_func(ds.depth_compare.unwrap_or_default()),
+                mask: ds.depth_write_enabled.unwrap_or_default(),
+            }),
+            depth_bias: desc
+                .depth_stencil
+                .as_ref()
+                .map(|ds| ds.bias)
+                .unwrap_or_default(),
+            stencil: desc
+                .depth_stencil
+                .as_ref()
+                .map(|ds| conv::map_stencil(&ds.stencil)),
+            alpha_to_coverage_enabled: desc.multisample.alpha_to_coverage_enabled,
+        })
+    }
+
+    /// A compute pipeline of `desc`: its program linked in parallel, finished later, when
+    /// `deferred` (and the context links in parallel).
+    unsafe fn compute_pipeline(
+        &self,
+        desc: &crate::ComputePipelineDescriptor<
+            super::PipelineLayout,
+            super::ShaderModule,
+            super::PipelineCache,
+        >,
+        deferred: bool,
+    ) -> Result<super::ComputePipeline, crate::PipelineError> {
+        let gl = &self.shared.context.lock();
+        let mut shaders = ArrayVec::new();
+        shaders.push((naga::ShaderStage::Compute, &desc.stage));
+        let inner = unsafe {
+            self.create_pipeline(
+                gl,
+                super::PassKind::Compute,
+                shaders,
+                desc.layout,
+                desc.label,
+                None,
+                deferred,
+            )
+        }?;
+
+        self.counters.compute_pipelines.add(1);
+
+        Ok(super::ComputePipeline { inner })
     }
 }
 
@@ -1971,92 +2242,25 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::RenderPipeline, crate::PipelineError> {
-        let (vertex_stage, vertex_buffers) = match &desc.vertex_processor {
-            crate::VertexProcessor::Standard {
-                vertex_buffers,
-                ref vertex_stage,
-            } => (vertex_stage, vertex_buffers),
-            crate::VertexProcessor::Mesh { .. } => unreachable!(),
-        };
-        let gl = &self.shared.context.lock();
-        let mut shaders = ArrayVec::new();
-        shaders.push((naga::ShaderStage::Vertex, vertex_stage));
-        if let Some(ref fs) = desc.fragment_stage {
-            shaders.push((naga::ShaderStage::Fragment, fs));
-        }
-        let inner = unsafe {
-            self.create_pipeline(
-                gl,
-                super::PassKind::Render,
-                shaders,
-                desc.layout,
-                desc.label,
-                desc.multiview_mask,
-            )
-        }?;
+        unsafe { self.render_pipeline(desc, false) }
+    }
 
-        let (vertex_buffers, vertex_attributes) = {
-            let mut buffers = Vec::new();
-            let mut attributes = Vec::new();
-            for (index, vb_layout) in vertex_buffers.iter().enumerate() {
-                let vb_desc = if let Some(vb_layout) = vb_layout {
-                    for vat in vb_layout.attributes.iter() {
-                        let format_desc = conv::describe_vertex_format(vat.format);
-                        attributes.push(super::AttributeDesc {
-                            location: vat.shader_location,
-                            offset: vat.offset as u32,
-                            buffer_index: index as u32,
-                            format_desc,
-                        });
-                    }
-                    Some(super::VertexBufferDesc {
-                        step: vb_layout.step_mode,
-                        stride: vb_layout.array_stride as u32,
-                    })
-                } else {
-                    None
-                };
-                buffers.push(vb_desc);
-            }
-            (buffers.into_boxed_slice(), attributes.into_boxed_slice())
-        };
+    unsafe fn create_render_pipeline_deferred(
+        &self,
+        desc: &crate::RenderPipelineDescriptor<
+            super::PipelineLayout,
+            super::ShaderModule,
+            super::PipelineCache,
+        >,
+    ) -> Result<super::RenderPipeline, crate::PipelineError> {
+        unsafe { self.render_pipeline(desc, true) }
+    }
 
-        let color_targets = {
-            let mut targets = Vec::new();
-            for ct in desc.color_targets.iter().filter_map(|at| at.as_ref()) {
-                targets.push(super::ColorTargetDesc {
-                    mask: ct.write_mask,
-                    blend: ct.blend.as_ref().map(conv::map_blend),
-                });
-            }
-            //Note: if any of the states are different, and `INDEPENDENT_BLEND` flag
-            // is not exposed, then this pipeline will not bind correctly.
-            targets.into_boxed_slice()
-        };
-
-        self.counters.render_pipelines.add(1);
-
-        Ok(super::RenderPipeline {
-            inner,
-            primitive: desc.primitive,
-            vertex_buffers,
-            vertex_attributes,
-            color_targets,
-            depth: desc.depth_stencil.as_ref().map(|ds| super::DepthState {
-                function: conv::map_compare_func(ds.depth_compare.unwrap_or_default()),
-                mask: ds.depth_write_enabled.unwrap_or_default(),
-            }),
-            depth_bias: desc
-                .depth_stencil
-                .as_ref()
-                .map(|ds| ds.bias)
-                .unwrap_or_default(),
-            stencil: desc
-                .depth_stencil
-                .as_ref()
-                .map(|ds| conv::map_stencil(&ds.stencil)),
-            alpha_to_coverage_enabled: desc.multisample.alpha_to_coverage_enabled,
-        })
+    unsafe fn finish_render_pipeline(
+        &self,
+        pipeline: &super::RenderPipeline,
+    ) -> Option<Result<(), crate::PipelineError>> {
+        unsafe { self.finish(&pipeline.inner) }
     }
 
     unsafe fn destroy_render_pipeline(&self, pipeline: super::RenderPipeline) {
@@ -2071,6 +2275,10 @@ impl crate::Device for super::Device {
                 Ok(ref p) => p.program != pipeline.inner.program,
                 Err(_) => false,
             });
+            self.shared
+                .linking
+                .lock()
+                .retain(|&program| program != pipeline.inner.program);
             unsafe { gl.delete_program(pipeline.inner.program) };
         }
 
@@ -2085,23 +2293,25 @@ impl crate::Device for super::Device {
             super::PipelineCache,
         >,
     ) -> Result<super::ComputePipeline, crate::PipelineError> {
-        let gl = &self.shared.context.lock();
-        let mut shaders = ArrayVec::new();
-        shaders.push((naga::ShaderStage::Compute, &desc.stage));
-        let inner = unsafe {
-            self.create_pipeline(
-                gl,
-                super::PassKind::Compute,
-                shaders,
-                desc.layout,
-                desc.label,
-                None,
-            )
-        }?;
+        unsafe { self.compute_pipeline(desc, false) }
+    }
 
-        self.counters.compute_pipelines.add(1);
+    unsafe fn create_compute_pipeline_deferred(
+        &self,
+        desc: &crate::ComputePipelineDescriptor<
+            super::PipelineLayout,
+            super::ShaderModule,
+            super::PipelineCache,
+        >,
+    ) -> Result<super::ComputePipeline, crate::PipelineError> {
+        unsafe { self.compute_pipeline(desc, true) }
+    }
 
-        Ok(super::ComputePipeline { inner })
+    unsafe fn finish_compute_pipeline(
+        &self,
+        pipeline: &super::ComputePipeline,
+    ) -> Option<Result<(), crate::PipelineError>> {
+        unsafe { self.finish(&pipeline.inner) }
     }
 
     unsafe fn destroy_compute_pipeline(&self, pipeline: super::ComputePipeline) {
@@ -2116,6 +2326,10 @@ impl crate::Device for super::Device {
                 Ok(ref p) => p.program != pipeline.inner.program,
                 Err(_) => false,
             });
+            self.shared
+                .linking
+                .lock()
+                .retain(|&program| program != pipeline.inner.program);
             unsafe { gl.delete_program(pipeline.inner.program) };
         }
 

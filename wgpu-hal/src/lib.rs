@@ -1202,6 +1202,41 @@ pub trait Device: WasmNotSendSync {
     ) -> Result<<Self::A as Api>::RenderPipeline, PipelineError>;
     unsafe fn destroy_render_pipeline(&self, pipeline: <Self::A as Api>::RenderPipeline);
 
+    /// [`Self::create_render_pipeline`], leaving the pipeline's compile to go on away from
+    /// this thread where the backend can: GL with `KHR_parallel_shader_compile`. Elsewhere it
+    /// is [`Self::create_render_pipeline`].
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::create_render_pipeline`]; and the pipeline is set in no command encoder
+    /// until [`Self::finish_render_pipeline`] gives `Some(Ok(()))` for it.
+    #[allow(clippy::type_complexity)]
+    unsafe fn create_render_pipeline_deferred(
+        &self,
+        desc: &RenderPipelineDescriptor<
+            <Self::A as Api>::PipelineLayout,
+            <Self::A as Api>::ShaderModule,
+            <Self::A as Api>::PipelineCache,
+        >,
+    ) -> Result<<Self::A as Api>::RenderPipeline, PipelineError> {
+        unsafe { self.create_render_pipeline(desc) }
+    }
+
+    /// For a pipeline [`Self::create_render_pipeline_deferred`] created: `None` while its
+    /// compile goes on, else whether it compiled — `Ok`, and it may be used. Elsewhere
+    /// `Some(Ok(()))`.
+    ///
+    /// # Safety
+    ///
+    /// `pipeline` was created on this device.
+    unsafe fn finish_render_pipeline(
+        &self,
+        pipeline: &<Self::A as Api>::RenderPipeline,
+    ) -> Option<Result<(), PipelineError>> {
+        let _ = pipeline;
+        Some(Ok(()))
+    }
+
     /// Create a compute pipeline according to `desc`.
     ///
     /// The returned pipeline's lifetime is independent of that of
@@ -1217,6 +1252,41 @@ pub trait Device: WasmNotSendSync {
         >,
     ) -> Result<<Self::A as Api>::ComputePipeline, PipelineError>;
     unsafe fn destroy_compute_pipeline(&self, pipeline: <Self::A as Api>::ComputePipeline);
+
+    /// [`Self::create_compute_pipeline`], leaving the pipeline's compile to go on away from
+    /// this thread where the backend can: GL with `KHR_parallel_shader_compile`. Elsewhere it
+    /// is [`Self::create_compute_pipeline`].
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::create_compute_pipeline`]; and the pipeline is set in no command encoder
+    /// until [`Self::finish_compute_pipeline`] gives `Some(Ok(()))` for it.
+    #[allow(clippy::type_complexity)]
+    unsafe fn create_compute_pipeline_deferred(
+        &self,
+        desc: &ComputePipelineDescriptor<
+            <Self::A as Api>::PipelineLayout,
+            <Self::A as Api>::ShaderModule,
+            <Self::A as Api>::PipelineCache,
+        >,
+    ) -> Result<<Self::A as Api>::ComputePipeline, PipelineError> {
+        unsafe { self.create_compute_pipeline(desc) }
+    }
+
+    /// For a pipeline [`Self::create_compute_pipeline_deferred`] created: `None` while its
+    /// compile goes on, else whether it compiled — `Ok`, and it may be used. Elsewhere
+    /// `Some(Ok(()))`.
+    ///
+    /// # Safety
+    ///
+    /// `pipeline` was created on this device.
+    unsafe fn finish_compute_pipeline(
+        &self,
+        pipeline: &<Self::A as Api>::ComputePipeline,
+    ) -> Option<Result<(), PipelineError>> {
+        let _ = pipeline;
+        Some(Ok(()))
+    }
 
     /// Create a ray tracing pipeline according to `desc`.
     ///

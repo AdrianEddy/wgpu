@@ -126,6 +126,20 @@ pub trait DynDevice: DynResource {
     ) -> Result<Box<dyn DynRenderPipeline>, PipelineError>;
     /// Dynamic version of [Device::destroy_render_pipeline]
     unsafe fn destroy_render_pipeline(&self, pipeline: Box<dyn DynRenderPipeline>);
+    /// Dynamic version of [Device::create_render_pipeline_deferred]
+    unsafe fn create_render_pipeline_deferred(
+        &self,
+        desc: &RenderPipelineDescriptor<
+            dyn DynPipelineLayout,
+            dyn DynShaderModule,
+            dyn DynPipelineCache,
+        >,
+    ) -> Result<Box<dyn DynRenderPipeline>, PipelineError>;
+    /// Dynamic version of [Device::finish_render_pipeline]
+    unsafe fn finish_render_pipeline(
+        &self,
+        pipeline: &dyn DynRenderPipeline,
+    ) -> Option<Result<(), PipelineError>>;
 
     /// Dynamic version of [Device::create_compute_pipeline]
     unsafe fn create_compute_pipeline(
@@ -138,6 +152,20 @@ pub trait DynDevice: DynResource {
     ) -> Result<Box<dyn DynComputePipeline>, PipelineError>;
     /// Dynamic version of [Device::destroy_compute_pipeline]
     unsafe fn destroy_compute_pipeline(&self, pipeline: Box<dyn DynComputePipeline>);
+    /// Dynamic version of [Device::create_compute_pipeline_deferred]
+    unsafe fn create_compute_pipeline_deferred(
+        &self,
+        desc: &ComputePipelineDescriptor<
+            dyn DynPipelineLayout,
+            dyn DynShaderModule,
+            dyn DynPipelineCache,
+        >,
+    ) -> Result<Box<dyn DynComputePipeline>, PipelineError>;
+    /// Dynamic version of [Device::finish_compute_pipeline]
+    unsafe fn finish_compute_pipeline(
+        &self,
+        pipeline: &dyn DynComputePipeline,
+    ) -> Option<Result<(), PipelineError>>;
 
     /// Dynamic version of [Device::create_ray_tracing_pipeline]
     unsafe fn create_ray_tracing_pipeline(
@@ -457,36 +485,25 @@ impl<D: Device + DynResource> DynDevice for D {
             dyn DynPipelineCache,
         >,
     ) -> Result<Box<dyn DynRenderPipeline>, PipelineError> {
-        let desc = RenderPipelineDescriptor {
-            label: desc.label,
-            layout: desc.layout.expect_downcast_ref(),
-            vertex_processor: match &desc.vertex_processor {
-                crate::VertexProcessor::Standard {
-                    vertex_buffers,
-                    vertex_stage,
-                } => crate::VertexProcessor::Standard {
-                    vertex_buffers,
-                    vertex_stage: vertex_stage.clone().expect_downcast(),
-                },
-                crate::VertexProcessor::Mesh {
-                    task_stage: task,
-                    mesh_stage: mesh,
-                } => crate::VertexProcessor::Mesh {
-                    task_stage: task.as_ref().map(|a| a.clone().expect_downcast()),
-                    mesh_stage: mesh.clone().expect_downcast(),
-                },
-            },
-            primitive: desc.primitive,
-            depth_stencil: desc.depth_stencil.clone(),
-            multisample: desc.multisample,
-            fragment_stage: desc.fragment_stage.clone().map(|f| f.expect_downcast()),
-            color_targets: desc.color_targets,
-            multiview_mask: desc.multiview_mask,
-            cache: desc.cache.map(|c| c.expect_downcast_ref()),
-        };
+        unsafe { render_pipeline(self, desc, D::create_render_pipeline) }
+    }
 
-        unsafe { D::create_render_pipeline(self, &desc) }
-            .map(|b| -> Box<dyn DynRenderPipeline> { Box::new(b) })
+    unsafe fn create_render_pipeline_deferred(
+        &self,
+        desc: &RenderPipelineDescriptor<
+            dyn DynPipelineLayout,
+            dyn DynShaderModule,
+            dyn DynPipelineCache,
+        >,
+    ) -> Result<Box<dyn DynRenderPipeline>, PipelineError> {
+        unsafe { render_pipeline(self, desc, D::create_render_pipeline_deferred) }
+    }
+
+    unsafe fn finish_render_pipeline(
+        &self,
+        pipeline: &dyn DynRenderPipeline,
+    ) -> Option<Result<(), PipelineError>> {
+        unsafe { D::finish_render_pipeline(self, pipeline.expect_downcast_ref()) }
     }
 
     unsafe fn destroy_render_pipeline(&self, pipeline: Box<dyn DynRenderPipeline>) {
@@ -501,15 +518,25 @@ impl<D: Device + DynResource> DynDevice for D {
             dyn DynPipelineCache,
         >,
     ) -> Result<Box<dyn DynComputePipeline>, PipelineError> {
-        let desc = ComputePipelineDescriptor {
-            label: desc.label,
-            layout: desc.layout.expect_downcast_ref(),
-            stage: desc.stage.clone().expect_downcast(),
-            cache: desc.cache.as_ref().map(|c| c.expect_downcast_ref()),
-        };
+        unsafe { compute_pipeline(self, desc, D::create_compute_pipeline) }
+    }
 
-        unsafe { D::create_compute_pipeline(self, &desc) }
-            .map(|b| -> Box<dyn DynComputePipeline> { Box::new(b) })
+    unsafe fn create_compute_pipeline_deferred(
+        &self,
+        desc: &ComputePipelineDescriptor<
+            dyn DynPipelineLayout,
+            dyn DynShaderModule,
+            dyn DynPipelineCache,
+        >,
+    ) -> Result<Box<dyn DynComputePipeline>, PipelineError> {
+        unsafe { compute_pipeline(self, desc, D::create_compute_pipeline_deferred) }
+    }
+
+    unsafe fn finish_compute_pipeline(
+        &self,
+        pipeline: &dyn DynComputePipeline,
+    ) -> Option<Result<(), PipelineError>> {
+        unsafe { D::finish_compute_pipeline(self, pipeline.expect_downcast_ref()) }
     }
 
     unsafe fn destroy_compute_pipeline(&self, pipeline: Box<dyn DynComputePipeline>) {
@@ -695,4 +722,81 @@ impl<D: Device + DynResource> DynDevice for D {
     fn check_if_oom(&self) -> Result<(), DeviceError> {
         D::check_if_oom(self)
     }
+}
+
+/// `desc` as `D` takes it, handed to `create` (one of `D`'s render pipeline creations).
+#[allow(clippy::type_complexity)]
+unsafe fn render_pipeline<D: Device + DynResource>(
+    device: &D,
+    desc: &RenderPipelineDescriptor<
+        dyn DynPipelineLayout,
+        dyn DynShaderModule,
+        dyn DynPipelineCache,
+    >,
+    create: unsafe fn(
+        &D,
+        &RenderPipelineDescriptor<
+            <D::A as Api>::PipelineLayout,
+            <D::A as Api>::ShaderModule,
+            <D::A as Api>::PipelineCache,
+        >,
+    ) -> Result<<D::A as Api>::RenderPipeline, PipelineError>,
+) -> Result<Box<dyn DynRenderPipeline>, PipelineError> {
+    let desc = RenderPipelineDescriptor {
+        label: desc.label,
+        layout: desc.layout.expect_downcast_ref(),
+        vertex_processor: match &desc.vertex_processor {
+            crate::VertexProcessor::Standard {
+                vertex_buffers,
+                vertex_stage,
+            } => crate::VertexProcessor::Standard {
+                vertex_buffers,
+                vertex_stage: vertex_stage.clone().expect_downcast(),
+            },
+            crate::VertexProcessor::Mesh {
+                task_stage: task,
+                mesh_stage: mesh,
+            } => crate::VertexProcessor::Mesh {
+                task_stage: task.as_ref().map(|a| a.clone().expect_downcast()),
+                mesh_stage: mesh.clone().expect_downcast(),
+            },
+        },
+        primitive: desc.primitive,
+        depth_stencil: desc.depth_stencil.clone(),
+        multisample: desc.multisample,
+        fragment_stage: desc.fragment_stage.clone().map(|f| f.expect_downcast()),
+        color_targets: desc.color_targets,
+        multiview_mask: desc.multiview_mask,
+        cache: desc.cache.map(|c| c.expect_downcast_ref()),
+    };
+
+    unsafe { create(device, &desc) }.map(|b| -> Box<dyn DynRenderPipeline> { Box::new(b) })
+}
+
+/// `desc` as `D` takes it, handed to `create` (one of `D`'s compute pipeline creations).
+#[allow(clippy::type_complexity)]
+unsafe fn compute_pipeline<D: Device + DynResource>(
+    device: &D,
+    desc: &ComputePipelineDescriptor<
+        dyn DynPipelineLayout,
+        dyn DynShaderModule,
+        dyn DynPipelineCache,
+    >,
+    create: unsafe fn(
+        &D,
+        &ComputePipelineDescriptor<
+            <D::A as Api>::PipelineLayout,
+            <D::A as Api>::ShaderModule,
+            <D::A as Api>::PipelineCache,
+        >,
+    ) -> Result<<D::A as Api>::ComputePipeline, PipelineError>,
+) -> Result<Box<dyn DynComputePipeline>, PipelineError> {
+    let desc = ComputePipelineDescriptor {
+        label: desc.label,
+        layout: desc.layout.expect_downcast_ref(),
+        stage: desc.stage.clone().expect_downcast(),
+        cache: desc.cache.as_ref().map(|c| c.expect_downcast_ref()),
+    };
+
+    unsafe { create(device, &desc) }.map(|b| -> Box<dyn DynComputePipeline> { Box::new(b) })
 }

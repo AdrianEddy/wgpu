@@ -86,7 +86,13 @@ angle = ["wgpu-core?/angle"]
 vulkan-portability = ["wgpu-core?/vulkan-portability"]
 
 ## Enables the GLES backend on WebAssembly only.
-webgl = ["web", "wgpu-core/webgl", "dep:wgpu-hal", "dep:smallvec"]
+webgl = [
+    "web",
+    "wgpu-core/webgl",
+    "dep:wgpu-hal",
+    "dep:smallvec",
+    "dep:wasm-bindgen-futures",
+]
 
 #! ### Backend features
 
