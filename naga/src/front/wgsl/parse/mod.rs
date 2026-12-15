@@ -21,6 +21,13 @@ pub mod directive;
 pub mod lexer;
 pub mod number;
 
+/// An expression parsed, and its binary operator with that operator's span,
+/// if it is a binary operation parsed at the rule's own level.
+type ParsedOperation<'a> = (
+    Handle<ast::Expression<'a>>,
+    Option<(crate::BinaryOperator, Span)>,
+);
+
 /// State for constructing an AST expression.
 ///
 /// Not to be confused with [`lower::ExpressionContext`], which is for producing
@@ -83,26 +90,6 @@ struct ExpressionContext<'input, 'temp, 'out> {
 }
 
 impl<'a> ExpressionContext<'a, '_, '_> {
-    fn parse_binary_op(
-        &mut self,
-        lexer: &mut Lexer<'a>,
-        classifier: impl Fn(Token<'a>) -> Option<crate::BinaryOperator>,
-        mut parser: impl FnMut(&mut Lexer<'a>, &mut Self) -> Result<'a, Handle<ast::Expression<'a>>>,
-    ) -> Result<'a, Handle<ast::Expression<'a>>> {
-        let start = lexer.start_byte_offset();
-        let mut accumulator = parser(lexer, self)?;
-        while let Some(op) = classifier(lexer.peek().0) {
-            let _ = lexer.next();
-            let left = accumulator;
-            let right = parser(lexer, self)?;
-            accumulator = self.expressions.append(
-                ast::Expression::Binary { op, left, right },
-                lexer.span_from(start),
-            );
-        }
-        Ok(accumulator)
-    }
-
     fn declare_local(&mut self, name: ast::Ident<'a>) -> Result<'a, Handle<ast::Local>> {
         let handle = self.locals.append(ast::Local, name.span);
         if let Some(old) = self.local_table.add(name.name, handle) {
@@ -698,163 +685,272 @@ impl Parser {
         Ok(singular_expr)
     }
 
-    fn equality_expression<'a>(
+    /// The binary operator next in `lexer`, if any, and its span. In a
+    /// template's arguments (`generic`), `<` opens a template list and `>`,
+    /// `>=` and `>>` close one: none of them is an operator there.
+    fn peek_binary_operator(
+        lexer: &mut Lexer<'_>,
+        generic: bool,
+    ) -> Option<(crate::BinaryOperator, Span)> {
+        use crate::BinaryOperator as Op;
+        let (token, span) = lexer.peek();
+        let op = match token {
+            Token::Operation('*') => Op::Multiply,
+            Token::Operation('/') => Op::Divide,
+            Token::Operation('%') => Op::Modulo,
+            Token::Operation('+') => Op::Add,
+            Token::Operation('-') => Op::Subtract,
+            Token::ShiftOperation('<') => Op::ShiftLeft,
+            Token::ShiftOperation('>') if !generic => Op::ShiftRight,
+            Token::Paren('<') if !generic => Op::Less,
+            Token::Paren('>') if !generic => Op::Greater,
+            Token::LogicalOperation('<') => Op::LessEqual,
+            Token::LogicalOperation('>') if !generic => Op::GreaterEqual,
+            Token::LogicalOperation('=') => Op::Equal,
+            Token::LogicalOperation('!') => Op::NotEqual,
+            Token::LogicalOperation('&') => Op::LogicalAnd,
+            Token::LogicalOperation('|') => Op::LogicalOr,
+            Token::Operation('&') => Op::And,
+            Token::Operation('|') => Op::InclusiveOr,
+            Token::Operation('^') => Op::ExclusiveOr,
+            _ => return None,
+        };
+        Some((op, span))
+    }
+
+    /// The rest of a left-associative chain of the binary operators `takes`
+    /// whose first operand, parsed from `start`, is `left`: each operator
+    /// followed by an operand `operand` parses. The chain's last operator,
+    /// if any: the expression's own.
+    #[allow(clippy::too_many_arguments)]
+    fn binary_chain<'a>(
         &mut self,
         lexer: &mut Lexer<'a>,
-        context: &mut ExpressionContext<'a, '_, '_>,
-    ) -> Result<'a, Handle<ast::Expression<'a>>> {
-        // equality_expression
-        context.parse_binary_op(
+        ctx: &mut ExpressionContext<'a, '_, '_>,
+        generic: bool,
+        start: usize,
+        mut left: Handle<ast::Expression<'a>>,
+        takes: impl Fn(crate::BinaryOperator) -> bool,
+        mut operand: impl FnMut(
+            &mut Self,
+            &mut Lexer<'a>,
+            &mut ExpressionContext<'a, '_, '_>,
+        ) -> Result<'a, Handle<ast::Expression<'a>>>,
+    ) -> Result<'a, ParsedOperation<'a>> {
+        let mut last = None;
+        while let Some((op, span)) =
+            Self::peek_binary_operator(lexer, generic).filter(|&(op, _)| takes(op))
+        {
+            let _ = lexer.next();
+            let right = operand(self, lexer, ctx)?;
+            left = ctx.expressions.append(
+                ast::Expression::Binary { op, left, right },
+                lexer.span_from(start),
+            );
+            last = Some((op, span));
+        }
+        Ok((left, last))
+    }
+
+    /// The rest of a `multiplicative_expression` whose first
+    /// `unary_expression`, parsed from `start`, is `first`.
+    fn multiplicative_expression_from<'a>(
+        &mut self,
+        lexer: &mut Lexer<'a>,
+        ctx: &mut ExpressionContext<'a, '_, '_>,
+        generic: bool,
+        start: usize,
+        first: Handle<ast::Expression<'a>>,
+    ) -> Result<'a, ParsedOperation<'a>> {
+        use crate::BinaryOperator as Op;
+        self.binary_chain(
             lexer,
-            |token| match token {
-                Token::LogicalOperation('=') => Some(crate::BinaryOperator::Equal),
-                Token::LogicalOperation('!') => Some(crate::BinaryOperator::NotEqual),
-                _ => None,
-            },
-            // relational_expression
-            |lexer, context| {
-                let enclosing = self.race_rules(Rule::GenericExpr, Rule::EnclosedExpr);
-                context.parse_binary_op(
-                    lexer,
-                    match enclosing {
-                        Some(Rule::GenericExpr) => |token| match token {
-                            Token::LogicalOperation('<') => Some(crate::BinaryOperator::LessEqual),
-                            _ => None,
-                        },
-                        _ => |token| match token {
-                            Token::Paren('<') => Some(crate::BinaryOperator::Less),
-                            Token::Paren('>') => Some(crate::BinaryOperator::Greater),
-                            Token::LogicalOperation('<') => Some(crate::BinaryOperator::LessEqual),
-                            Token::LogicalOperation('>') => {
-                                Some(crate::BinaryOperator::GreaterEqual)
-                            }
-                            _ => None,
-                        },
-                    },
-                    // shift_expression
-                    |lexer, context| {
-                        context.parse_binary_op(
-                            lexer,
-                            match enclosing {
-                                Some(Rule::GenericExpr) => |token| match token {
-                                    Token::ShiftOperation('<') => {
-                                        Some(crate::BinaryOperator::ShiftLeft)
-                                    }
-                                    _ => None,
-                                },
-                                _ => |token| match token {
-                                    Token::ShiftOperation('<') => {
-                                        Some(crate::BinaryOperator::ShiftLeft)
-                                    }
-                                    Token::ShiftOperation('>') => {
-                                        Some(crate::BinaryOperator::ShiftRight)
-                                    }
-                                    _ => None,
-                                },
-                            },
-                            // additive_expression
-                            |lexer, context| {
-                                context.parse_binary_op(
-                                    lexer,
-                                    |token| match token {
-                                        Token::Operation('+') => Some(crate::BinaryOperator::Add),
-                                        Token::Operation('-') => {
-                                            Some(crate::BinaryOperator::Subtract)
-                                        }
-                                        _ => None,
-                                    },
-                                    // multiplicative_expression
-                                    |lexer, context| {
-                                        context.parse_binary_op(
-                                            lexer,
-                                            |token| match token {
-                                                Token::Operation('*') => {
-                                                    Some(crate::BinaryOperator::Multiply)
-                                                }
-                                                Token::Operation('/') => {
-                                                    Some(crate::BinaryOperator::Divide)
-                                                }
-                                                Token::Operation('%') => {
-                                                    Some(crate::BinaryOperator::Modulo)
-                                                }
-                                                _ => None,
-                                            },
-                                            |lexer, context| self.unary_expression(lexer, context),
-                                        )
-                                    },
-                                )
-                            },
-                        )
-                    },
-                )
-            },
+            ctx,
+            generic,
+            start,
+            first,
+            |op| matches!(op, Op::Multiply | Op::Divide | Op::Modulo),
+            |this, lexer, ctx| this.unary_expression(lexer, ctx),
         )
     }
 
+    /// The rest of a `shift_expression` whose first `unary_expression`,
+    /// parsed from `start`, is `first`: a shift of it by a
+    /// `unary_expression`, or an `additive_expression`. Neither takes the
+    /// other's operators.
+    fn shift_expression_from<'a>(
+        &mut self,
+        lexer: &mut Lexer<'a>,
+        ctx: &mut ExpressionContext<'a, '_, '_>,
+        generic: bool,
+        start: usize,
+        first: Handle<ast::Expression<'a>>,
+    ) -> Result<'a, ParsedOperation<'a>> {
+        use crate::BinaryOperator as Op;
+        let is_shift = |op| matches!(op, Op::ShiftLeft | Op::ShiftRight);
+        let is_arithmetic = |op| {
+            matches!(
+                op,
+                Op::Multiply | Op::Divide | Op::Modulo | Op::Add | Op::Subtract
+            )
+        };
+        let parsed = match Self::peek_binary_operator(lexer, generic) {
+            Some((op, span)) if is_shift(op) => {
+                let _ = lexer.next();
+                let right = self.unary_expression(lexer, ctx)?;
+                let shift = ctx.expressions.append(
+                    ast::Expression::Binary {
+                        op,
+                        left: first,
+                        right,
+                    },
+                    lexer.span_from(start),
+                );
+                (shift, Some((op, span)))
+            }
+            _ => {
+                let (product, times) =
+                    self.multiplicative_expression_from(lexer, ctx, generic, start, first)?;
+                let (sum, plus) = self.binary_chain(
+                    lexer,
+                    ctx,
+                    generic,
+                    start,
+                    product,
+                    |op| matches!(op, Op::Add | Op::Subtract),
+                    |this, lexer, ctx| {
+                        let start = lexer.start_byte_offset();
+                        let first = this.unary_expression(lexer, ctx)?;
+                        Ok(this
+                            .multiplicative_expression_from(lexer, ctx, generic, start, first)?
+                            .0)
+                    },
+                )?;
+                (sum, plus.or(times))
+            }
+        };
+        if let (Some((op, span)), Some((next, next_span))) =
+            (parsed.1, Self::peek_binary_operator(lexer, generic))
+        {
+            if is_shift(next) && (is_shift(op) || is_arithmetic(op))
+                || is_shift(op) && is_arithmetic(next)
+            {
+                return Err(Box::new(Error::OperatorsNeedParentheses(span, next_span)));
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// The rest of a `relational_expression` whose first
+    /// `unary_expression`, parsed from `start`, is `first`: a
+    /// `shift_expression`, or one compared with another. Comparisons do not
+    /// chain.
+    fn relational_expression_from<'a>(
+        &mut self,
+        lexer: &mut Lexer<'a>,
+        ctx: &mut ExpressionContext<'a, '_, '_>,
+        generic: bool,
+        start: usize,
+        first: Handle<ast::Expression<'a>>,
+    ) -> Result<'a, ParsedOperation<'a>> {
+        use crate::BinaryOperator as Op;
+        let is_relational = |op| {
+            matches!(
+                op,
+                Op::Less
+                    | Op::LessEqual
+                    | Op::Greater
+                    | Op::GreaterEqual
+                    | Op::Equal
+                    | Op::NotEqual
+            )
+        };
+        let (left, root) = self.shift_expression_from(lexer, ctx, generic, start, first)?;
+        let Some((op, span)) =
+            Self::peek_binary_operator(lexer, generic).filter(|&(op, _)| is_relational(op))
+        else {
+            return Ok((left, root));
+        };
+        let _ = lexer.next();
+        let right_start = lexer.start_byte_offset();
+        let right_first = self.unary_expression(lexer, ctx)?;
+        let (right, _) =
+            self.shift_expression_from(lexer, ctx, generic, right_start, right_first)?;
+        let comparison = ctx.expressions.append(
+            ast::Expression::Binary { op, left, right },
+            lexer.span_from(start),
+        );
+        if let Some((_, next_span)) =
+            Self::peek_binary_operator(lexer, generic).filter(|&(next, _)| is_relational(next))
+        {
+            return Err(Box::new(Error::OperatorsNeedParentheses(span, next_span)));
+        }
+        Ok((comparison, Some((op, span))))
+    }
+
+    /// Parse an `expression`. WGSL orders only the multiplicative,
+    /// additive, shift and relational operators among themselves: a
+    /// bitwise expression applies one bitwise operator to unary
+    /// expressions, and a short-circuit expression one short-circuit
+    /// operator to relational expressions, so mixing either with another
+    /// operator needs parentheses, as do a shift of an arithmetic
+    /// expression and a chain of comparisons.
     fn expression<'a>(
         &mut self,
         lexer: &mut Lexer<'a>,
         context: &mut ExpressionContext<'a, '_, '_>,
     ) -> Result<'a, Handle<ast::Expression<'a>>> {
+        use crate::BinaryOperator as Op;
         self.track_recursion(|this| {
             this.push_rule_span(Rule::GeneralExpr, lexer);
-            // logical_or_expression
-            let handle = context.parse_binary_op(
-                lexer,
-                |token| match token {
-                    Token::LogicalOperation('|') => Some(crate::BinaryOperator::LogicalOr),
-                    _ => None,
-                },
-                // logical_and_expression
-                |lexer, context| {
-                    context.parse_binary_op(
+            let generic =
+                this.race_rules(Rule::GenericExpr, Rule::EnclosedExpr) == Some(Rule::GenericExpr);
+            let start = lexer.start_byte_offset();
+            let first = this.unary_expression(lexer, context)?;
+            let (handle, root) = match Self::peek_binary_operator(lexer, generic) {
+                // bitwise_expression
+                Some((bitwise @ (Op::And | Op::InclusiveOr | Op::ExclusiveOr), _)) => this
+                    .binary_chain(
                         lexer,
-                        |token| match token {
-                            Token::LogicalOperation('&') => Some(crate::BinaryOperator::LogicalAnd),
-                            _ => None,
-                        },
-                        // inclusive_or_expression
-                        |lexer, context| {
-                            context.parse_binary_op(
+                        context,
+                        generic,
+                        start,
+                        first,
+                        |op| op == bitwise,
+                        |this, lexer, ctx| this.unary_expression(lexer, ctx),
+                    )?,
+                _ => {
+                    let comparison =
+                        this.relational_expression_from(lexer, context, generic, start, first)?;
+                    match Self::peek_binary_operator(lexer, generic) {
+                        // short_circuit_and_expression, short_circuit_or_expression
+                        Some((logical @ (Op::LogicalAnd | Op::LogicalOr), _)) => this
+                            .binary_chain(
                                 lexer,
-                                |token| match token {
-                                    Token::Operation('|') => {
-                                        Some(crate::BinaryOperator::InclusiveOr)
-                                    }
-                                    _ => None,
+                                context,
+                                generic,
+                                start,
+                                comparison.0,
+                                |op| op == logical,
+                                |this, lexer, ctx| {
+                                    let start = lexer.start_byte_offset();
+                                    let first = this.unary_expression(lexer, ctx)?;
+                                    Ok(this
+                                        .relational_expression_from(
+                                            lexer, ctx, generic, start, first,
+                                        )?
+                                        .0)
                                 },
-                                // exclusive_or_expression
-                                |lexer, context| {
-                                    context.parse_binary_op(
-                                        lexer,
-                                        |token| match token {
-                                            Token::Operation('^') => {
-                                                Some(crate::BinaryOperator::ExclusiveOr)
-                                            }
-                                            _ => None,
-                                        },
-                                        // and_expression
-                                        |lexer, context| {
-                                            context.parse_binary_op(
-                                                lexer,
-                                                |token| match token {
-                                                    Token::Operation('&') => {
-                                                        Some(crate::BinaryOperator::And)
-                                                    }
-                                                    _ => None,
-                                                },
-                                                |lexer, context| {
-                                                    this.equality_expression(lexer, context)
-                                                },
-                                            )
-                                        },
-                                    )
-                                },
-                            )
-                        },
-                    )
-                },
-            )?;
+                            )?,
+                        _ => comparison,
+                    }
+                }
+            };
+            if let (Some((_, span)), Some((_, next_span))) =
+                (root, Self::peek_binary_operator(lexer, generic))
+            {
+                return Err(Box::new(Error::OperatorsNeedParentheses(span, next_span)));
+            }
             this.pop_rule_span(lexer);
             Ok(handle)
         })

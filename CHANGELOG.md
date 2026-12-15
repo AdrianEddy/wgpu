@@ -159,6 +159,7 @@ See [#10196](https://github.com/gfx-rs/wgpu/issues/10196). By @AdrianEddy.
 
 #### naga
 
+- WGSL: reject expressions that mix operators the WGSL grammar orders no precedence between, as browsers do: a bitwise operator with any other (`a * b ^ c`, `a & b | c`), `&&` with `||`, a shift with an arithmetic operator or another shift (`a << b + c`), and chained comparisons (`a < b < c`, `a < b == c`). naga parsed them with C's precedence, so a shader it accepted failed to compile in browsers. The error names both operators. wgpu-core's timestamp normalization shader had one. By @AdrianEddy.
 - SPIR-V: declare the `*ArrayDynamicIndexing` and `*ArrayNonUniformIndexing` capabilities that dynamically and non-uniformly indexed binding arrays use (VUID-StandaloneSpirv-*ArrayDynamicIndexing-10127 to -10130, VUID-RuntimeSpirv-*ArrayNonUniformIndexing-10134 to -10137), and decorate `arrayLength`'s access chain `NonUniform`. Users of `spv::Options::capabilities` must allow them; uniform buffer arrays are written without theirs where not allowed. By @AdrianEddy.
 
 #### DX12

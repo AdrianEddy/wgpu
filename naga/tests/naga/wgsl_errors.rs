@@ -7185,3 +7185,85 @@ fn main() {
 ",
     );
 }
+
+/// A function whose body is `let x = <expression>;`, over operands of each
+/// type the operators take.
+fn expression_body(expression: &str) -> String {
+    format!(
+        "fn f(a: u32, b: u32, c: u32, d: u32, p: bool, q: bool, r: bool) {{\n    let x = {expression};\n}}\n"
+    )
+}
+
+#[test]
+fn mixed_operators_need_parentheses() {
+    check(
+        &expression_body("a * b ^ c"),
+        r###"error: mixing `*` and `^` requires parentheses
+  ┌─ wgsl:2:15
+  │
+2 │     let x = a * b ^ c;
+  │               ^   ^ needs parentheses
+  │               │    
+  │               with this operator
+  │
+  = note: WGSL orders only the multiplicative, additive, shift and relational operators; see <https://www.w3.org/TR/WGSL/#operator-precedence-associativity>.
+
+"###,
+    );
+}
+
+#[test]
+fn operators_wgsl_orders_no_precedence_between() {
+    for (expression, operators) in [
+        ("a * b ^ c", ("*", "^")),
+        ("a ^ b * c", ("^", "*")),
+        ("a & b | c", ("&", "|")),
+        ("a ^ b << c", ("^", "<<")),
+        ("a & b == c", ("&", "==")),
+        ("a + b & c", ("+", "&")),
+        ("a < b & p", ("<", "&")),
+        ("a << b + c", ("<<", "+")),
+        ("a + b << c", ("+", "<<")),
+        ("a * b >> c", ("*", ">>")),
+        ("a << b << c", ("<<", "<<")),
+        ("a < b < c", ("<", "<")),
+        ("a < b == p", ("<", "==")),
+        ("a == b != p", ("==", "!=")),
+        ("p && q || r", ("&&", "||")),
+        ("p || q && r", ("||", "&&")),
+        ("p && q & r", ("&&", "&")),
+    ] {
+        let (first, second) = operators;
+        check_error_matches(
+            &expression_body(expression),
+            &format!("mixing `{first}` and `{second}` requires parentheses"),
+        );
+    }
+}
+
+#[test]
+fn operators_wgsl_orders_parse_without_parentheses() {
+    for expression in [
+        "a + b * c - d % 3u",
+        "(a * b) ^ c",
+        "(a * b) ^ (c * d) ^ a",
+        "a & b & c",
+        "~a | b | c",
+        "a << b < c",
+        "a + b < c * d",
+        "(a < b) == p",
+        "a < b && c > d && p",
+        "p || q || a != b",
+        "!p && q",
+        "(a >> 1u) + b",
+    ] {
+        check_success(&expression_body(expression));
+    }
+    // A template's arguments take the operators that do not close it.
+    check_success(
+        "const N = 2u;\n\
+         var<private> v: array<u32, N << 1u>;\n\
+         var<private> w: array<u32, N * 2u + 1u>;\n\
+         var<private> y: array<u32, N & 3u>;\n",
+    );
+}

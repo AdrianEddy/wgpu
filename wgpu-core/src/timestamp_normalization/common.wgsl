@@ -47,7 +47,7 @@ fn high(a: u32) -> u32 {
 ///
 /// The high 16 bits of each argument are discarded.
 fn u32_from_u16s(w1: u32, w0: u32) -> u32 {
-    return low(w1) << 16 | low(w0);
+    return (low(w1) << 16) | low(w0);
 }
 
 // Multiplies a 64-bit number by a 32-bit number and outputs a 96-bit result.

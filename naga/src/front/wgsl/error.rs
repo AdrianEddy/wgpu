@@ -373,6 +373,9 @@ pub(crate) enum Error<'a> {
     UnknownEnableExtension(Span, &'a str),
     UnknownLanguageExtension(Span, &'a str),
     UnknownDiagnosticRuleName(Span),
+    /// Two binary operators that WGSL gives no order between, the first's
+    /// span then the second's.
+    OperatorsNeedParentheses(Span, Span),
     SizeAttributeTooLow(Span, u32),
     SizeAttributeRequiresFixedFootprint(Span),
     AlignAttributeTooLow(Span, Alignment),
@@ -1137,6 +1140,23 @@ impl<'a> Error<'a> {
                 notes: vec![concat!(
                     "See available extensions at ",
                     "<https://www.w3.org/TR/WGSL/#language-extensions-sec>."
+                )
+                .into()],
+            },
+            Error::OperatorsNeedParentheses(first, second) => ParseError {
+                message: format!(
+                    "mixing `{}` and `{}` requires parentheses",
+                    &source[*first],
+                    &source[*second]
+                )
+                .into(),
+                labels: vec![
+                    (*second, "needs parentheses".into()),
+                    (*first, "with this operator".into()),
+                ],
+                notes: vec![concat!(
+                    "WGSL orders only the multiplicative, additive, shift and relational ",
+                    "operators; see <https://www.w3.org/TR/WGSL/#operator-precedence-associativity>."
                 )
                 .into()],
             },
