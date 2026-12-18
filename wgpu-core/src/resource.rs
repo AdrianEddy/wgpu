@@ -259,6 +259,13 @@ macro_rules! impl_trackable {
 pub(crate) enum BufferMapState {
     /// Mapped at creation.
     Init { staging_buffer: StagingBuffer },
+    /// Mapped at creation, but the buffer's creation failed: host memory that
+    /// unmapping discards.
+    ///
+    /// WebGPU maps a buffer created with `mappedAtCreation` before the device
+    /// validates its creation, so the mapping exists even if the buffer turns
+    /// out invalid, and can be written and read until it is unmapped.
+    InitInvalid { memory: InvalidBufferMapping },
     /// Waiting for GPU to be done before mapping
     Waiting(BufferPendingMapping),
     /// Mapped
@@ -275,6 +282,66 @@ pub(crate) enum BufferMapState {
 unsafe impl Send for BufferMapState {}
 #[cfg(send_sync)]
 unsafe impl Sync for BufferMapState {}
+
+/// The mapping of an invalid buffer created mapped
+/// ([`BufferMapState::InitInvalid`]): zeroed host memory, aligned to
+/// [`wgt::MAP_ALIGNMENT`], which the mapped ranges handed out write through
+/// as they write through a device mapping. An empty mapping allocates
+/// nothing: its pointer is dangling, and no byte is read or written through
+/// it.
+///
+/// The size is the buffer's, which the device may have refused for being
+/// too large: WebGPU maps it all the same, and where the memory cannot be
+/// allocated (a browser's `createBuffer` throws a `RangeError` there), the
+/// buffer gets no mapping. The memory is zeroed, which most allocators leave
+/// to the system's untouched pages, so a large mapping takes little physical
+/// memory until it is written; on Windows it is charged to the commit limit
+/// at once.
+pub(crate) struct InvalidBufferMapping {
+    ptr: NonNull<u8>,
+    /// The allocation's layout; zero-sized for an empty mapping, which
+    /// allocates nothing.
+    layout: core::alloc::Layout,
+}
+
+impl InvalidBufferMapping {
+    /// `size` bytes of zeroed memory, or `None` if they cannot be allocated.
+    fn new(size: wgt::BufferAddress) -> Option<Self> {
+        let size = usize::try_from(size).ok()?;
+        let layout =
+            core::alloc::Layout::from_size_align(size, wgt::MAP_ALIGNMENT as usize).ok()?;
+        if size == 0 {
+            return Some(Self {
+                ptr: NonNull::dangling(),
+                layout,
+            });
+        }
+        // SAFETY: `layout` is not zero-sized.
+        let ptr = NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })?;
+        Some(Self { ptr, layout })
+    }
+
+    fn ptr(&self) -> NonNull<u8> {
+        self.ptr
+    }
+}
+
+impl Drop for InvalidBufferMapping {
+    fn drop(&mut self) {
+        if self.layout.size() != 0 {
+            // SAFETY: `ptr` was allocated by the global allocator with `layout`.
+            unsafe { alloc::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+        }
+    }
+}
+
+impl fmt::Debug for InvalidBufferMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvalidBufferMapping")
+            .field("size", &self.layout.size())
+            .finish()
+    }
+}
 
 /// Represents a mapped range in the buffer.
 ///
@@ -612,7 +679,7 @@ impl Drop for Buffer {
                 false
             }
             BufferMapState::Active { .. } => true,
-            BufferMapState::Idle => false,
+            BufferMapState::InitInvalid { .. } | BufferMapState::Idle => false,
         };
 
         let ResourceState::Valid(state) = &mut self.state else {
@@ -684,7 +751,23 @@ impl Buffer {
         self.state().map(|_| ())
     }
 
+    /// The buffer a creation from `desc` that failed returns.
+    ///
+    /// If `desc` asks for the buffer mapped at creation, it is mapped into host
+    /// memory, as WebGPU maps it before validating the creation: the mapping
+    /// can be written and read until it is unmapped, and unmapping discards
+    /// it. Not if `desc.size` is not a multiple of
+    /// [`wgt::COPY_BUFFER_ALIGNMENT`], where WebGPU maps nothing, or if the
+    /// memory cannot be allocated.
     pub fn invalid(device: Arc<Device>, desc: &BufferDescriptor) -> Arc<Self> {
+        let map_state = desc
+            .mapped_at_creation
+            .then_some(desc.size)
+            .filter(|size| size.is_multiple_of(wgt::COPY_BUFFER_ALIGNMENT))
+            .and_then(InvalidBufferMapping::new)
+            .map_or(BufferMapState::Idle, |memory| BufferMapState::InitInvalid {
+                memory,
+            });
         Arc::new(Buffer {
             state: ResourceState::Invalid,
             usage: desc.usage,
@@ -693,7 +776,7 @@ impl Buffer {
                 rank::BUFFER_INITIALIZATION_STATUS,
                 BufferInitTracker::new(0),
             ),
-            map_state: Arc::new(RwLock::new(rank::BUFFER_MAP_STATE, BufferMapState::Idle)),
+            map_state: Arc::new(RwLock::new(rank::BUFFER_MAP_STATE, map_state)),
             label: desc.label.to_string(),
             tracking_data: TrackingData::new(device.tracker_indices.buffers.clone()),
             bind_groups: Mutex::new(rank::BUFFER_BIND_GROUPS, WeakVec::new()),
@@ -950,7 +1033,9 @@ impl Buffer {
             {
                 let map_state = &mut *self.map_state.write();
                 *map_state = match *map_state {
-                    BufferMapState::Init { .. } | BufferMapState::Active { .. } => {
+                    BufferMapState::Init { .. }
+                    | BufferMapState::InitInvalid { .. }
+                    | BufferMapState::Active { .. } => {
                         return Err((callback, BufferAccessError::AlreadyMapped));
                     }
                     BufferMapState::Waiting(_) => {
@@ -1034,49 +1119,32 @@ impl Buffer {
             Arc::as_ptr(self)
         );
 
-        self.check_is_valid()?;
-        {
-            let snatch_guard = self.device.snatchable_lock.read();
-            self.check_destroyed(&snatch_guard)?;
-        }
-
         let range_size = if let Some(size) = size {
             size
         } else {
             self.size.saturating_sub(offset)
         };
 
-        if !offset.is_multiple_of(wgt::MAP_ALIGNMENT) {
-            return Err(BufferAccessError::UnalignedOffset { offset });
+        // An invalid buffer is mapped only if it was created mapped
+        // (`Buffer::invalid`), into host memory.
+        if let Err(invalid) = self.check_is_valid() {
+            let map_state = &*self.map_state.read();
+            let BufferMapState::InitInvalid { ref memory } = *map_state else {
+                return Err(invalid.into());
+            };
+            Self::check_mapped_range_alignment(offset, range_size)?;
+            return self.mapped_at_creation_range(memory.ptr(), offset, range_size);
         }
-        if !range_size.is_multiple_of(wgt::COPY_BUFFER_ALIGNMENT) {
-            return Err(BufferAccessError::UnalignedRangeSize { range_size });
+        {
+            let snatch_guard = self.device.snatchable_lock.read();
+            self.check_destroyed(&snatch_guard)?;
         }
+
+        Self::check_mapped_range_alignment(offset, range_size)?;
         let map_state = &*self.map_state.read();
         match *map_state {
             BufferMapState::Init { ref staging_buffer } => {
-                if offset > self.size {
-                    return Err(BufferAccessError::MapStartOffsetOverrun {
-                        offset,
-                        buffer_size: self.size,
-                    });
-                }
-                // NOTE: Should never underflow because of our earlier check.
-                if range_size > self.size - offset {
-                    return Err(BufferAccessError::MapEndOffsetOverrun {
-                        offset,
-                        size: range_size,
-                        buffer_size: self.size,
-                    });
-                }
-                let ptr = unsafe { staging_buffer.ptr() };
-                let ptr = unsafe { NonNull::new_unchecked(ptr.as_ptr().offset(offset as isize)) };
-                Ok(BufferMapping::new(
-                    ptr,
-                    range_size,
-                    MapMode::Write,
-                    self.map_state.clone(),
-                ))
+                self.mapped_at_creation_range(unsafe { staging_buffer.ptr() }, offset, range_size)
             }
             BufferMapState::Active {
                 ref mapping,
@@ -1114,8 +1182,55 @@ impl Buffer {
                     ))
                 }
             }
-            BufferMapState::Idle | BufferMapState::Waiting(_) => Err(BufferAccessError::NotMapped),
+            // A valid buffer is never `InitInvalid`.
+            BufferMapState::InitInvalid { .. }
+            | BufferMapState::Idle
+            | BufferMapState::Waiting(_) => Err(BufferAccessError::NotMapped),
         }
+    }
+
+    fn check_mapped_range_alignment(
+        offset: wgt::BufferAddress,
+        range_size: wgt::BufferAddress,
+    ) -> Result<(), BufferAccessError> {
+        if !offset.is_multiple_of(wgt::MAP_ALIGNMENT) {
+            return Err(BufferAccessError::UnalignedOffset { offset });
+        }
+        if !range_size.is_multiple_of(wgt::COPY_BUFFER_ALIGNMENT) {
+            return Err(BufferAccessError::UnalignedRangeSize { range_size });
+        }
+        Ok(())
+    }
+
+    /// The range `offset..offset + range_size` of this buffer's mapping at
+    /// creation, which starts at `base` and covers the whole buffer.
+    fn mapped_at_creation_range(
+        &self,
+        base: NonNull<u8>,
+        offset: wgt::BufferAddress,
+        range_size: wgt::BufferAddress,
+    ) -> Result<BufferMapping, BufferAccessError> {
+        if offset > self.size {
+            return Err(BufferAccessError::MapStartOffsetOverrun {
+                offset,
+                buffer_size: self.size,
+            });
+        }
+        // NOTE: Should never underflow because of our earlier check.
+        if range_size > self.size - offset {
+            return Err(BufferAccessError::MapEndOffsetOverrun {
+                offset,
+                size: range_size,
+                buffer_size: self.size,
+            });
+        }
+        let ptr = unsafe { NonNull::new_unchecked(base.as_ptr().offset(offset as isize)) };
+        Ok(BufferMapping::new(
+            ptr,
+            range_size,
+            MapMode::Write,
+            self.map_state.clone(),
+        ))
     }
     /// This function returns [`None`] only if [`Self::map_state`] is not [`BufferMapState::Waiting`].
     /// Other errors are returned within `BufferMapPendingClosure`.
@@ -1203,7 +1318,14 @@ impl Buffer {
         // We can stop here if the buffer is invalid or destroyed because:
         // - if the device was invalid from the start it couldn't have been mapped via `map_async` anyway
         // - if the buffer was destroyed (via `Buffer::destroy`) it was first unmapped
-        let raw_buf = self.try_raw(&snatch_guard).ok()?;
+        // An invalid buffer's mapping at creation is host memory, which is discarded.
+        let Ok(raw_buf) = self.try_raw(&snatch_guard) else {
+            let mut map_state = self.map_state.write();
+            if let BufferMapState::InitInvalid { .. } = *map_state {
+                *map_state = BufferMapState::Idle;
+            }
+            return None;
+        };
         let map_state = mem::replace(&mut *self.map_state.write(), BufferMapState::Idle);
         match map_state {
             BufferMapState::Init { staging_buffer } => {
@@ -1263,7 +1385,8 @@ impl Buffer {
                 }
                 None
             }
-            BufferMapState::Idle => None,
+            // A valid buffer is never `InitInvalid`.
+            BufferMapState::InitInvalid { .. } | BufferMapState::Idle => None,
             BufferMapState::Waiting(pending) => {
                 Some((pending.callback, Err(BufferAccessError::MapAborted)))
             }
@@ -1313,11 +1436,12 @@ impl Buffer {
             trace.add(trace::Action::DestroyBuffer(self.to_trace()));
         }
 
+        // Destroying a buffer unmaps it, an invalid buffer mapped at creation too.
+        self.unmap();
+
         let ResourceState::Valid(state) = &self.state else {
             return;
         };
-
-        self.unmap();
 
         let temp = {
             let mut snatch_guard = device.snatchable_lock.write();

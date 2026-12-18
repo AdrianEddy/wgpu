@@ -13,6 +13,7 @@ pub fn all_tests(vec: &mut Vec<GpuTestInitializer>) {
         DEVICE_DESTROY_THEN_LOST,
         DIFFERENT_BGL_ORDER_BW_SHADER_AND_API,
         DEVICE_DESTROY_THEN_BUFFER_CLEANUP,
+        DEVICE_DESTROY_THEN_MAPPED_AT_CREATION,
         DEVICE_AND_QUEUE_HAVE_DIFFERENT_IDS,
         REQUEST_DEVICE_ERROR_MESSAGE_NATIVE,
     ]);
@@ -693,6 +694,48 @@ static DEVICE_DESTROY_THEN_BUFFER_CLEANUP: GpuTestConfiguration = GpuTestConfigu
 
         // Poll the device, which should try to clean up its resources.
         ctx.instance.poll_all(true);
+    });
+
+// A buffer created mapped on a destroyed device is invalid, and mapped all the
+// same until it is unmapped, as WebGPU maps it before validating its creation.
+// So `create_buffer_init`, which writes through that mapping, returns.
+#[apply(gpu_test!)]
+static DEVICE_DESTROY_THEN_MAPPED_AT_CREATION: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(TestParameters::default())
+    .run_sync(|ctx| {
+        use wgpu::util::DeviceExt as _;
+
+        ctx.device.destroy();
+        ctx.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+
+        let _ = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: &[1, 2, 3, 4, 5, 6, 7, 8],
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+
+        for usage in [
+            wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        ] {
+            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256,
+                usage,
+                mapped_at_creation: true,
+            });
+            buffer
+                .get_mapped_range_mut(..)
+                .unwrap()
+                .slice(..)
+                .copy_from_slice(&[7; 256]);
+            buffer.unmap();
+            assert!(buffer.get_mapped_range(..).is_err(), "{usage:?}");
+        }
     });
 
 #[apply(gpu_test!)]

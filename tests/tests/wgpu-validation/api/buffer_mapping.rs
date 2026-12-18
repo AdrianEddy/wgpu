@@ -446,3 +446,136 @@ fn concurrent_mapping_and_unmapping() {
         hits[0],
     );
 }
+
+/// A noop device that has been destroyed, whose errors are ignored: creating
+/// anything on it fails.
+fn destroyed_device() -> wgpu::Device {
+    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+    device.on_uncaptured_error(std::sync::Arc::new(|_error| ()));
+    device.destroy();
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    device
+}
+
+/// Whether wgpu-core holds a mapping of `buffer`: the API refuses a range of
+/// an unmapped buffer before wgpu-core is asked, so this asks wgpu-core itself.
+fn core_mapped(buffer: &wgpu::Buffer) -> bool {
+    // SAFETY: the mapping is only looked up, and dropped at once; the buffer's
+    // state is not changed.
+    let core = unsafe { buffer.as_core() }.expect("a wgpu-core buffer");
+    core.get_mapped_range(0, None).is_ok()
+}
+
+/// Write `pattern` into `buffer`'s mapping at creation, check that the mapping
+/// holds it, then unmap the buffer.
+fn write_and_unmap(buffer: &wgpu::Buffer, pattern: &[u8]) {
+    let mut mapping = buffer.get_mapped_range_mut(..).unwrap();
+    write_mapping_is_zeroed(mapping.slice(..));
+    mapping.slice(..pattern.len()).copy_from_slice(pattern);
+    let ptr = mapping.slice(..).as_raw_ptr().cast::<u8>();
+    for (i, &byte) in pattern.iter().enumerate() {
+        // SAFETY: as in `write_mapping_is_zeroed`, the goal is to verify what the mapping holds.
+        assert_eq!(unsafe { ptr.add(i).read() }, byte, "byte at index {i}");
+    }
+    drop(mapping);
+    buffer.unmap();
+}
+
+/// WebGPU maps a buffer created with `mappedAtCreation` before the device
+/// validates its creation, so the mapping exists even if the buffer turns out
+/// invalid, until it is unmapped. On a destroyed device every creation fails;
+/// the mapping is there all the same, with and without `MAP_WRITE`.
+#[test]
+fn mapped_at_creation_on_a_destroyed_device() {
+    let device = destroyed_device();
+    for usage in [
+        wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+    ] {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64,
+            usage,
+            mapped_at_creation: true,
+        });
+        write_and_unmap(&buffer, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(
+            buffer.get_mapped_range(..).is_err(),
+            "{usage:?}: unmapped, the buffer has no mapping"
+        );
+        assert!(!core_mapped(&buffer), "{usage:?}: unmapping discarded it");
+    }
+}
+
+/// `create_buffer_init` writes its contents through the buffer's mapping at
+/// creation, so on a destroyed device it returns an invalid buffer.
+#[test]
+fn create_buffer_init_on_a_destroyed_device() {
+    use wgpu::util::DeviceExt as _;
+
+    let device = destroyed_device();
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("init"),
+        contents: &[1, 2, 3, 4, 5],
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    assert_eq!(buffer.size(), 8);
+}
+
+/// A buffer whose creation fails validation is mapped at creation too, and its
+/// validation error is reported.
+#[test]
+fn mapped_at_creation_of_an_invalid_buffer() {
+    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    // `MAP_READ | MAP_WRITE` is an invalid combination of usages.
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("invalid"),
+        size: 16,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+        mapped_at_creation: true,
+    });
+    assert!(
+        pollster::block_on(scope.pop()).is_some(),
+        "the creation fails"
+    );
+    write_and_unmap(&buffer, &[9; 16]);
+    assert!(buffer.get_mapped_range(..).is_err());
+    assert!(!core_mapped(&buffer), "unmapping discarded the mapping");
+}
+
+/// Destroying an invalid buffer mapped at creation unmaps it.
+#[test]
+fn destroying_an_invalid_buffer_mapped_at_creation() {
+    let device = destroyed_device();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    assert!(buffer.get_mapped_range_mut(..).is_ok());
+    assert!(core_mapped(&buffer));
+    buffer.destroy();
+    assert!(buffer.get_mapped_range_mut(..).is_err());
+    assert!(!core_mapped(&buffer), "destroying discarded the mapping");
+}
+
+/// A size WebGPU refuses to map at creation, one that is not a multiple of
+/// `COPY_BUFFER_ALIGNMENT`, gives an invalid buffer no mapping.
+#[test]
+fn no_mapping_at_creation_for_an_unaligned_size() {
+    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 6,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    assert!(
+        pollster::block_on(scope.pop()).is_some(),
+        "the creation fails"
+    );
+    assert!(buffer.slice(..4).get_mapped_range_mut().is_err());
+}
