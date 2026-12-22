@@ -36,20 +36,25 @@ fn is_valid_objc_call(_device: &ProtocolObject<dyn MTLDevice>, _sel: Sel) -> boo
 }
 
 /// Whether the render ICB probe may run on this device. Apple's paravirtual
-/// device aborts the process instead of failing the probe, and on Macs with
-/// Tier 1 argument buffers compiling the probe's ICB argument buffer aborts the
-/// shader compiler. The Simulator has no ICBs, and creating one there is a
-/// failed assertion ("not supported in the simulator") that aborts the process
-/// too.
+/// device aborts the process instead of failing the probe. The Simulator has no
+/// ICBs, and creating one there is a failed assertion ("not supported in the
+/// simulator") that aborts the process too.
+///
+/// On a Mac only Apple's GPUs run it. On the others with Tier 1 argument buffers
+/// compiling the probe's ICB argument buffer aborts the shader compiler, and on
+/// Intel's with Tier 2 the probe's draw can hang until the GPU's watchdog ends it,
+/// about six seconds later: at every launch on an Ice Lake Iris Plus, at every
+/// second device of a process on an Iris Plus 655. AMD's with Tier 2 are left out
+/// too, although one of them passed.
+/// See gfx-rs/wgpu#11386, gfx-rs/wgpu#11382 and gfx-rs/wgpu#10927.
 fn render_icb_probe_allowed(
     is_simulator: bool,
     is_virtual: bool,
     os_type: super::OsType,
-    argument_buffers: Option<MTLArgumentBuffersTier>,
+    is_apple_gpu: bool,
 ) -> bool {
-    let tier1_mac =
-        os_type == super::OsType::Macos && argument_buffers == Some(MTLArgumentBuffersTier::Tier1);
-    !is_simulator && !is_virtual && !tier1_mac
+    let foreign_gpu = os_type == super::OsType::Macos && !is_apple_gpu;
+    !is_simulator && !is_virtual && !foreign_gpu
 }
 
 /// Maximum number of command buffers for `MTLCommandQueue`s that we create.
@@ -877,13 +882,13 @@ impl super::CapabilitiesQuery {
         // only means they keep taking the per-draw indirect loop. The probe
         // chooses a lowering, never a capability.
         //
-        // Devices that crash on the probe instead of failing it are excluded up
-        // front; see `render_icb_probe_allowed`.
+        // Devices that crash or hang on the probe instead of failing it are
+        // excluded up front; see `render_icb_probe_allowed`.
         let probe_allowed = render_icb_probe_allowed(
             cfg!(target_abi = "sim"),
             is_virtual,
             os_type,
-            argument_buffers,
+            family_check && device.supportsFamily(MTLGPUFamily::Apple1),
         );
         let indirect_command_buffers_rendering = probe_allowed
             && available!(
@@ -2054,29 +2059,28 @@ impl super::OsType {
 #[cfg(test)]
 mod tests {
     use super::super::OsType;
-    use super::{render_icb_probe_allowed, MTLArgumentBuffersTier};
+    use super::render_icb_probe_allowed;
 
     #[test]
-    fn render_icb_probe_skipped_on_tier1_macs() {
-        let tier1 = Some(MTLArgumentBuffersTier::Tier1);
-        let tier2 = Some(MTLArgumentBuffersTier::Tier2);
-        let allowed = |is_virtual, os, tier| render_icb_probe_allowed(false, is_virtual, os, tier);
-        assert!(!allowed(false, OsType::Macos, tier1));
-        assert!(allowed(false, OsType::Macos, tier2));
-        assert!(allowed(false, OsType::Ios, tier1));
-        assert!(allowed(false, OsType::Ios, tier2));
-        assert!(!allowed(true, OsType::Macos, tier2));
-        assert!(!allowed(true, OsType::Ios, tier2));
+    fn render_icb_probe_runs_on_apple_gpus_alone() {
+        let allowed =
+            |is_virtual, os, apple| render_icb_probe_allowed(false, is_virtual, os, apple);
+        assert!(allowed(false, OsType::Macos, true));
+        assert!(allowed(false, OsType::Ios, true));
+        // An Intel Mac, with a GPU of Intel's or AMD's.
+        assert!(!allowed(false, OsType::Macos, false));
+        assert!(!allowed(true, OsType::Macos, true));
+        assert!(!allowed(true, OsType::Ios, true));
     }
 
     #[test]
     fn render_icb_probe_skipped_in_the_simulator() {
-        for tier in [MTLArgumentBuffersTier::Tier1, MTLArgumentBuffersTier::Tier2] {
+        for is_apple_gpu in [true, false] {
             assert!(!render_icb_probe_allowed(
                 true,
                 false,
                 OsType::Ios,
-                Some(tier)
+                is_apple_gpu
             ));
         }
     }
