@@ -38,15 +38,18 @@ fn is_valid_objc_call(_device: &ProtocolObject<dyn MTLDevice>, _sel: Sel) -> boo
 /// Whether the render ICB probe may run on this device. Apple's paravirtual
 /// device aborts the process instead of failing the probe, and on Macs with
 /// Tier 1 argument buffers compiling the probe's ICB argument buffer aborts the
-/// shader compiler.
+/// shader compiler. The Simulator has no ICBs, and creating one there is a
+/// failed assertion ("not supported in the simulator") that aborts the process
+/// too.
 fn render_icb_probe_allowed(
+    is_simulator: bool,
     is_virtual: bool,
     os_type: super::OsType,
     argument_buffers: Option<MTLArgumentBuffersTier>,
 ) -> bool {
     let tier1_mac =
         os_type == super::OsType::Macos && argument_buffers == Some(MTLArgumentBuffersTier::Tier1);
-    !is_virtual && !tier1_mac
+    !is_simulator && !is_virtual && !tier1_mac
 }
 
 /// Maximum number of command buffers for `MTLCommandQueue`s that we create.
@@ -876,7 +879,12 @@ impl super::CapabilitiesQuery {
         //
         // Devices that crash on the probe instead of failing it are excluded up
         // front; see `render_icb_probe_allowed`.
-        let probe_allowed = render_icb_probe_allowed(is_virtual, os_type, argument_buffers);
+        let probe_allowed = render_icb_probe_allowed(
+            cfg!(target_abi = "sim"),
+            is_virtual,
+            os_type,
+            argument_buffers,
+        );
         let indirect_command_buffers_rendering = probe_allowed
             && available!(
                 macos = 10.15,
@@ -2052,11 +2060,24 @@ mod tests {
     fn render_icb_probe_skipped_on_tier1_macs() {
         let tier1 = Some(MTLArgumentBuffersTier::Tier1);
         let tier2 = Some(MTLArgumentBuffersTier::Tier2);
-        assert!(!render_icb_probe_allowed(false, OsType::Macos, tier1));
-        assert!(render_icb_probe_allowed(false, OsType::Macos, tier2));
-        assert!(render_icb_probe_allowed(false, OsType::Ios, tier1));
-        assert!(render_icb_probe_allowed(false, OsType::Ios, tier2));
-        assert!(!render_icb_probe_allowed(true, OsType::Macos, tier2));
-        assert!(!render_icb_probe_allowed(true, OsType::Ios, tier2));
+        let allowed = |is_virtual, os, tier| render_icb_probe_allowed(false, is_virtual, os, tier);
+        assert!(!allowed(false, OsType::Macos, tier1));
+        assert!(allowed(false, OsType::Macos, tier2));
+        assert!(allowed(false, OsType::Ios, tier1));
+        assert!(allowed(false, OsType::Ios, tier2));
+        assert!(!allowed(true, OsType::Macos, tier2));
+        assert!(!allowed(true, OsType::Ios, tier2));
+    }
+
+    #[test]
+    fn render_icb_probe_skipped_in_the_simulator() {
+        for tier in [MTLArgumentBuffersTier::Tier1, MTLArgumentBuffersTier::Tier2] {
+            assert!(!render_icb_probe_allowed(
+                true,
+                false,
+                OsType::Ios,
+                Some(tier)
+            ));
+        }
     }
 }

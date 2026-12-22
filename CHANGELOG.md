@@ -203,6 +203,7 @@ See [#10196](https://github.com/gfx-rs/wgpu/issues/10196). By @AdrianEddy.
 #### Metal
 
 - Honour the timeout of a surface texture acquisition: `CAMetalLayer`'s `nextDrawable` waited indefinitely for a drawable, because the surface's configuration disabled its one-second timeout, although wgpu-core acquires with a timeout of one second. `get_current_texture` can now return `CurrentSurfaceTexture::Timeout` on Metal too. By @AdrianEddy.
+- Fix device creation in the iOS Simulator, which aborted the process at the probe for indirect command buffers. By @AdrianEddy.
 
 #### GLES
 
