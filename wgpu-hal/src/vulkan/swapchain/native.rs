@@ -1,13 +1,14 @@
 //! Vulkan Surface and Swapchain implementation using native Vulkan surfaces.
 
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
-use core::any::Any;
+use core::{any::Any, mem::ManuallyDrop, sync::atomic::Ordering, time::Duration};
+use std::sync::mpsc::{self, RecvTimeoutError};
 
 use ash::{google, khr, vk};
 use wgpu_sync::{Mutex, MutexGuard};
 
 use crate::vulkan::{
-    conv, map_host_device_oom_and_lost_err,
+    conv, get_lost_err, map_host_device_oom_and_lost_err,
     semaphore_list::SemaphoreType,
     swapchain::{
         Surface, SurfaceTextureMetadata, Swapchain, SwapchainSubmissionSemaphoreGuard, WindowHandle,
@@ -15,9 +16,17 @@ use crate::vulkan::{
     DeviceShared, InstanceShared, PnextChain,
 };
 
-pub(crate) struct NativeSurface {
+/// A `VkSurfaceKHR`, destroyed with the last who has it: its [`NativeSurface`], or a lost device's
+/// swapchain that is still being destroyed ([`NativeSwapchain`]'s `Drop`).
+struct RawSurface {
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
+    /// The surface's instance, which outlives it.
+    _instance: Arc<InstanceShared>,
+}
+
+pub(crate) struct NativeSurface {
+    surface: Arc<RawSurface>,
     instance: Arc<InstanceShared>,
     /// Built from the window's `HWND` (Windows only) to answer the display-HDR
     /// query; `None` for non-Win32 surfaces.
@@ -59,8 +68,11 @@ impl NativeSurface {
             )
         });
         Self {
-            raw,
-            functor,
+            surface: Arc::new(RawSurface {
+                raw,
+                functor,
+                _instance: Arc::clone(&instance.shared),
+            }),
             instance: Arc::clone(&instance.shared),
             #[cfg(windows)]
             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
@@ -70,7 +82,7 @@ impl NativeSurface {
     }
 
     pub fn as_raw(&self) -> vk::SurfaceKHR {
-        self.raw
+        self.surface.raw
     }
 
     /// # Safety
@@ -115,7 +127,7 @@ impl NativeSurface {
         let mut caps = vk::SurfaceCapabilities2KHR::default().push_next(&mut scaling);
         let mut mode = vk::SurfacePresentModeEXT::default().present_mode(present_mode);
         let info = vk::PhysicalDeviceSurfaceInfo2KHR::default()
-            .surface(self.raw)
+            .surface(self.surface.raw)
             .push_next(&mut mode);
         profiling::scope!("vkGetPhysicalDeviceSurfaceCapabilities2KHR");
         // SAFETY: Our caller's contract.
@@ -174,10 +186,10 @@ impl NativeSurface {
         }
         // SAFETY: The device's physical device and queue family, and this instance's surface.
         match unsafe {
-            self.functor.get_physical_device_surface_support(
+            self.surface.functor.get_physical_device_surface_support(
                 device.shared.physical_device,
                 device.shared.family_index,
-                self.raw,
+                self.surface.raw,
             )
         } {
             Ok(true) => Ok(()),
@@ -293,7 +305,7 @@ fn present_scaling_refusal(
     Ok(None)
 }
 
-impl Drop for NativeSurface {
+impl Drop for RawSurface {
     fn drop(&mut self) {
         unsafe {
             self.functor.destroy_surface(self.raw, None);
@@ -313,10 +325,10 @@ impl Surface for NativeSurface {
         {
             profiling::scope!("vkGetPhysicalDeviceSurfaceSupportKHR");
             match unsafe {
-                self.functor.get_physical_device_surface_support(
+                self.surface.functor.get_physical_device_surface_support(
                     adapter.raw,
                     queue_family_index,
-                    self.raw,
+                    self.surface.raw,
                 )
             } {
                 Ok(true) => (),
@@ -331,8 +343,9 @@ impl Surface for NativeSurface {
         let caps = {
             profiling::scope!("vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
             match unsafe {
-                self.functor
-                    .get_physical_device_surface_capabilities(adapter.raw, self.raw)
+                self.surface
+                    .functor
+                    .get_physical_device_surface_capabilities(adapter.raw, self.surface.raw)
             } {
                 Ok(caps) => caps,
                 Err(e) => {
@@ -364,8 +377,9 @@ impl Surface for NativeSurface {
         let raw_present_modes = {
             profiling::scope!("vkGetPhysicalDeviceSurfacePresentModesKHR");
             match unsafe {
-                self.functor
-                    .get_physical_device_surface_present_modes(adapter.raw, self.raw)
+                self.surface
+                    .functor
+                    .get_physical_device_surface_present_modes(adapter.raw, self.surface.raw)
             } {
                 Ok(present_modes) => present_modes,
                 Err(e) => {
@@ -379,8 +393,9 @@ impl Surface for NativeSurface {
         let raw_surface_formats = {
             profiling::scope!("vkGetPhysicalDeviceSurfaceFormatsKHR");
             match unsafe {
-                self.functor
-                    .get_physical_device_surface_formats(adapter.raw, self.raw)
+                self.surface
+                    .functor
+                    .get_physical_device_surface_formats(adapter.raw, self.surface.raw)
             } {
                 Ok(formats) => formats,
                 Err(e) => {
@@ -440,6 +455,10 @@ impl Surface for NativeSurface {
         swapchain: &mut Option<Box<dyn Swapchain>>,
     ) -> Result<(), crate::SurfaceError> {
         profiling::scope!("Device::create_swapchain");
+        if device.shared.lost.load(Ordering::Relaxed) {
+            *self.next_swapchain_create_chain.lock() = None;
+            return Err(crate::DeviceError::Lost.into());
+        }
         // Everything that can refuse the configuration comes before the configured swapchain is
         // released, and the decisions on the caller's chain are taken under its lock:
         // 1. The device and the surface: a swapchain needs `VK_KHR_swapchain` on the device, and
@@ -497,6 +516,10 @@ impl Surface for NativeSurface {
             // SAFETY: The caller's requirements: nothing derived from it is in use.
             unsafe { old.release_resources(device) };
         }
+        // Its teardown may have found the device lost.
+        if device.shared.lost.load(Ordering::Relaxed) {
+            return Err(crate::DeviceError::Lost.into());
+        }
         let functor = khr::swapchain::Device::new(&self.instance.raw, &device.shared.raw);
 
         let old_swapchain = old
@@ -521,7 +544,7 @@ impl Surface for NativeSurface {
 
         let mut info = vk::SwapchainCreateInfoKHR::default()
             .flags(raw_flags)
-            .surface(self.raw)
+            .surface(self.surface.raw)
             .min_image_count(config.maximum_frame_latency + 1) // TODO: https://github.com/gfx-rs/wgpu/issues/2869
             .image_format(original_format)
             .image_color_space(color_space)
@@ -561,7 +584,10 @@ impl Surface for NativeSurface {
 
         let result = {
             profiling::scope!("vkCreateSwapchainKHR");
-            unsafe { functor.create_swapchain(&info, None) }
+            // `old`, which goes at the end of this function, asks for the loss that this tells of.
+            device
+                .shared
+                .noting_loss(unsafe { functor.create_swapchain(&info, None) })
         };
 
         let raw = match result {
@@ -623,6 +649,7 @@ impl Surface for NativeSurface {
             raw,
             functor,
             device: Arc::clone(&device.shared),
+            surface: Arc::clone(&self.surface),
             images,
             fence,
             config: config.clone(),
@@ -661,6 +688,7 @@ pub(crate) struct NativeSwapchain {
     raw: vk::SwapchainKHR,
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
+    surface: Arc<RawSurface>,
     images: Vec<vk::Image>,
     /// Fence used to wait on the acquired image.
     fence: Option<vk::Fence>,
@@ -739,11 +767,57 @@ pub(crate) struct NativeSwapchain {
 }
 
 impl Drop for NativeSwapchain {
+    /// Destroys the swapchain, on a thread of its own if its device is lost
+    /// ([`destroys_lost_swapchains_apart`]): `vkDestroySwapchainKHR` may never return then, and
+    /// its caller may be the application's event loop. The device and the surface, which outlive
+    /// the swapchain, stay with that thread until it has ended, or for good.
+    ///
+    /// The caller waits for it a moment: another device's swapchain may follow for the same window,
+    /// which a driver may refuse while this one is there.
     fn drop(&mut self) {
-        unsafe {
-            self.functor.destroy_swapchain(self.raw, None);
+        let (functor, raw) = (self.functor.clone(), self.raw);
+        // SAFETY: The swapchain goes with `self`, whose teardown waited for its presents.
+        let destroy = move || unsafe { functor.destroy_swapchain(raw, None) };
+        let lost = self.device.lost.load(Ordering::Relaxed);
+        if !(lost && destroys_lost_swapchains_apart()) {
+            return destroy();
+        }
+        // Left undestroyed, like the swapchain, if no thread can be started.
+        let parents = ManuallyDrop::new((Arc::clone(&self.device), Arc::clone(&self.surface)));
+        let (destroyed, returns) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new().name("wgpu lost swapchain".into());
+        match thread.spawn(move || {
+            destroy();
+            drop(destroyed);
+            drop(ManuallyDrop::into_inner(parents));
+        }) {
+            // Ends early as the sender is dropped.
+            Ok(_) => {
+                if let Err(RecvTimeoutError::Timeout) =
+                    returns.recv_timeout(Duration::from_millis(200))
+                {
+                    log::info!("A lost device's swapchain is still being destroyed");
+                }
+            }
+            Err(error) => {
+                log::error!("A lost device's swapchain is left undestroyed: no thread: {error}")
+            }
         }
     }
+}
+
+/// Whether a swapchain's teardown asks the driver if the device is alive, with one submission of
+/// a fence, and a lost device's swapchain is destroyed on a thread of its own.
+///
+/// On Windows alone. Intel's driver (32.0.101.9175, Arc B570) waits in `vkDestroySwapchainKHR` for
+/// a present thread of its own, which doesn't always end once the driver was restarted: 4 of 16
+/// restarts blocked the caller for good. No other system's driver is known to.
+fn destroys_lost_swapchains_apart() -> bool {
+    #[cfg(any(test, feature = "vulkan_test_hooks"))]
+    if crate::vulkan::call_log::destroys_lost_swapchains_apart() {
+        return true;
+    }
+    cfg!(windows)
 }
 
 /// `VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT` (`VK_EXT_present_timing`), which `ash` 0.38 does not
@@ -773,15 +847,15 @@ impl PresentFences {
     /// A fence for the next present: one of a present that has completed, reset, else a free
     /// one, else a new one. `None`, and the swapchain's teardown waits for the queue instead, if
     /// creating one failed.
-    fn next(&mut self, device: &ash::Device) -> Option<vk::Fence> {
+    fn next(&mut self, device: &DeviceShared) -> Option<vk::Fence> {
         // Fences signal in the order of their presents: the oldest unsignaled one ends the search.
         while let Some(&oldest) = self.pending.front() {
             // SAFETY: A fence of the device.
-            if unsafe { device.get_fence_status(oldest) } != Ok(true) {
+            if device.noting_loss(unsafe { device.raw.get_fence_status(oldest) }) != Ok(true) {
                 break;
             }
             // SAFETY: Signaled, so no queue operation uses it.
-            if unsafe { device.reset_fences(&[oldest]) }.is_err() {
+            if unsafe { device.raw.reset_fences(&[oldest]) }.is_err() {
                 break;
             }
             self.pending.pop_front();
@@ -791,7 +865,11 @@ impl PresentFences {
             return Some(fence);
         }
         // SAFETY: A valid create info.
-        match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+        match unsafe {
+            device
+                .raw
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+        } {
             Ok(fence) => Some(fence),
             Err(error) => {
                 log::warn!("Presenting without a fence, as creating one failed: {error}");
@@ -830,12 +908,14 @@ impl PresentFences {
     /// # Safety
     ///
     /// The fences are `device`'s.
-    unsafe fn wait(&mut self, device: &ash::Device) -> bool {
+    unsafe fn wait(&mut self, device: &DeviceShared) -> bool {
         let waited = self.pending.is_empty()
             // SAFETY: Fences of the device, of presents enqueued.
-            || match unsafe {
-                device.wait_for_fences(self.pending.make_contiguous(), true, u64::MAX)
-            } {
+            || match device.noting_loss(unsafe {
+                device
+                    .raw
+                    .wait_for_fences(self.pending.make_contiguous(), true, u64::MAX)
+            }) {
                 // A lost device's fences are as good as signaled.
                 Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => true,
                 Err(error) => {
@@ -898,16 +978,16 @@ impl Swapchain for NativeSwapchain {
         // on them takes no queue lock, and waits for nothing else.
         let presents_done = self.present_fences.as_mut().is_some_and(|fences| {
             profiling::scope!("vkWaitForFences");
-            unsafe { fences.wait(&self.device.raw) }
+            unsafe { fences.wait(&self.device) }
         });
         if !presents_done {
             profiling::scope!("vkQueueWaitIdle");
             // The queue's idle wait covers its presents' queue operations (Vulkan 1.4.324).
             let _ = self
                 .device
-                .with_queue_lock(|| unsafe {
+                .noting_loss(self.device.with_queue_lock(|| unsafe {
                     self.device.raw.queue_wait_idle(self.device.raw_queue)
-                })
+                }))
                 .map_err(map_host_device_oom_and_lost_err);
         }
         if let Some(fences) = self.present_fences.as_mut() {
@@ -926,11 +1006,17 @@ impl Swapchain for NativeSwapchain {
             &mut self.present_semaphores,
             device,
         );
+
+        // Asked last, right ahead of the destruction.
+        if destroys_lost_swapchains_apart() {
+            // SAFETY: The device's own queue.
+            unsafe { self.device.look_for_a_loss() };
+        }
     }
 
     unsafe fn acquire(
         &mut self,
-        timeout: Option<core::time::Duration>,
+        timeout: Option<Duration>,
         fence: &crate::vulkan::Fence,
     ) -> Result<crate::AcquiredSurfaceTexture<crate::api::Vulkan>, crate::SurfaceError> {
         let mut timeout_ns = match timeout {
@@ -987,7 +1073,7 @@ impl Swapchain for NativeSwapchain {
         let acquire_fence = self.fence.unwrap_or_else(vk::Fence::null);
 
         // will block if no image is available
-        let (index, suboptimal) = match unsafe {
+        let (index, suboptimal) = match self.device.noting_loss(unsafe {
             profiling::scope!("vkAcquireNextImageKHR");
             self.functor.acquire_next_image(
                 self.raw,
@@ -995,7 +1081,7 @@ impl Swapchain for NativeSwapchain {
                 acquire_semaphore_guard.acquire,
                 acquire_fence,
             )
-        } {
+        }) {
             // We treat `VK_SUBOPTIMAL_KHR` as `VK_SUCCESS` on Android.
             // See the comment in `Queue::present`.
             #[cfg(target_os = "android")]
@@ -1020,8 +1106,7 @@ impl Swapchain for NativeSwapchain {
             unsafe {
                 // The `wait_all` argument must be `true` to avoid crash on some Android devices. See https://github.com/gfx-rs/wgpu/pull/8769
                 self.device
-                    .raw
-                    .wait_for_fences(&[fence], true, timeout_ns)
+                    .noting_loss(self.device.raw.wait_for_fences(&[fence], true, timeout_ns))
                     .map_err(map_host_device_oom_and_lost_err)?;
 
                 self.device
@@ -1165,7 +1250,7 @@ impl Swapchain for NativeSwapchain {
                 fences.unfenced = true;
                 None
             } else {
-                fences.next(&self.device.raw)
+                fences.next(&self.device)
             }
         });
         let present_fences;
@@ -1188,11 +1273,18 @@ impl Swapchain for NativeSwapchain {
         debug_assert!(Arc::ptr_eq(&self.device, &queue.device));
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
-            let presented = queue
-                .device
-                .with_queue_lock(|| unsafe { self.functor.queue_present(queue.raw, &vk_info) });
+            let presented =
+                queue
+                    .device
+                    .noting_loss(queue.device.with_queue_lock(|| unsafe {
+                        self.functor.queue_present(queue.raw, &vk_info)
+                    }));
             if let (Some(fences), Some(fence)) = (self.present_fences.as_mut(), present_fence) {
                 fences.presented(fence, presented);
+            }
+            // The present's own answer may not tell of a loss that its fence has told of already.
+            if self.device.lost.load(Ordering::Relaxed) {
+                return Err(get_lost_err().into());
             }
             presented.map_err(|error| {
                 match error {

@@ -1,5 +1,5 @@
 use alloc::{borrow::ToOwned as _, boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
-use core::{ffi::CStr, marker::PhantomData};
+use core::{ffi::CStr, marker::PhantomData, sync::atomic::AtomicBool};
 
 use ash::{ext, google, khr, vk};
 use wgpu_sync::Mutex;
@@ -4259,6 +4259,8 @@ impl super::Adapter {
                 enabled_features,
                 enabled_extensions,
             ),
+            lost: AtomicBool::new(false),
+            questions: Mutex::new(Vec::new()),
             extension_fns: super::DeviceExtensionFunctions {
                 debug_utils: debug_utils_fn,
                 draw_indirect_count: indirect_count_fn,

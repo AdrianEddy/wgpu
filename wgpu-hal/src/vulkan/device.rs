@@ -933,7 +933,8 @@ impl super::Device {
     /// Whether presents signal fences: whether the device has `swapchainMaintenance1`, from
     /// `VK_KHR_swapchain_maintenance1` or `VK_EXT_swapchain_maintenance1`. A swapchain's teardown
     /// then waits on the fences of its presents, without the queue lock, and for nothing else;
-    /// otherwise it waits for the queue to become idle, holding the lock.
+    /// otherwise it waits for the queue to become idle, holding the lock. On Windows it then takes
+    /// the lock for one submission, which it doesn't wait for.
     ///
     /// For wgpu's own tests and diagnostics, not a stable API.
     #[doc(hidden)]
@@ -2792,10 +2793,10 @@ impl crate::Device for super::Device {
         &self,
         fence: &super::Fence,
     ) -> Result<crate::FenceValue, crate::DeviceError> {
-        fence.get_latest(
+        self.shared.noting_device_error(fence.get_latest(
             &self.shared.raw,
             self.shared.extension_fns.timeline_semaphore.as_ref(),
-        )
+        ))
     }
     unsafe fn wait(
         &self,
@@ -3328,7 +3329,7 @@ impl super::DeviceShared {
                     },
                     None => unreachable!(),
                 };
-                match result {
+                match self.noting_loss(result) {
                     Ok(()) => Ok(true),
                     Err(vk::Result::TIMEOUT) => Ok(false),
                     Err(other) => Err(super::map_host_device_oom_and_lost_err(other)),
@@ -3350,13 +3351,13 @@ impl super::DeviceShared {
                             // clone to show we are using this fence while the pool is unlocked.
                             let fence = fence.clone();
                             drop(pool);
-                            match unsafe {
+                            match self.noting_loss(unsafe {
                                 self.raw.wait_for_fences(
                                     core::slice::from_ref(&fence),
                                     true,
                                     timeout_ns,
                                 )
-                            } {
+                            }) {
                                 Ok(()) => Ok(true),
                                 Err(vk::Result::TIMEOUT) => Ok(false),
                                 Err(other) => Err(super::map_host_device_oom_and_lost_err(other)),

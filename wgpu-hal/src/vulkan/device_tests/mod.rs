@@ -8,6 +8,7 @@
 mod core_properties2;
 mod enabled_features;
 mod injected;
+mod lost_swapchain;
 mod present_fences;
 mod queue_lock;
 mod surface_queries;
@@ -316,6 +317,22 @@ fn check_destroyed(calls: &[call_log::Call]) {
     assert_eq!(calls[last].in_flight, 0, "{calls:#?}");
 }
 
+/// Waits until the one device open is destroyed, which a lost one's swapchain may be ahead of on a
+/// thread of its own: the next device's functions replace the real ones that it still calls.
+fn wait_for_the_devices_end() {
+    for _ in 0..1000 {
+        let calls = call_log::take().calls;
+        if calls
+            .iter()
+            .any(|call| call.kind == call_log::Kind::DestroyDevice)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the device wasn't destroyed");
+}
+
 /// The span of each teardown in `calls`: from a mark `unconfigure` to the next mark
 /// `unconfigured`.
 fn teardowns(calls: &[call_log::Call]) -> Vec<Range<usize>> {
@@ -332,6 +349,12 @@ fn teardowns(calls: &[call_log::Call]) -> Vec<Range<usize>> {
             start..end
         })
         .collect()
+}
+
+/// Whether a teardown's `call` is a queue command, other than the submission with which a teardown
+/// on Windows asks whether the device is lost.
+fn is_teardown_command(call: &call_log::Call) -> bool {
+    call.kind == call_log::Kind::Queue && !(cfg!(windows) && call.name == "vkQueueSubmit")
 }
 
 /// How a device's swapchains wait for their presents in their teardown, for the test's output.

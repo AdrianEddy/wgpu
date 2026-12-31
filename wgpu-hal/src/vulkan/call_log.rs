@@ -10,18 +10,26 @@
 //! The wrappers cover every command that `vk.xml` marks as requiring host access to its queue to
 //! be externally synchronized (`externsync="maybe"`), and `vkSetDebugUtilsObjectNameEXT` naming a
 //! queue; `vkDeviceWaitIdle`; the fence and semaphore waits; the queue retrievals; and
-//! `vkDestroyDevice`.
+//! `vkDestroySwapchainKHR` and `vkDestroyDevice`.
 //!
-//! [`fail_next_submit`] makes the next `vkQueueSubmit` fail without submitting.
+//! [`fail_next_submit`] makes the next `vkQueueSubmit` fail, [`fail_next_present`] the next
+//! `vkQueuePresentKHR`, and [`fail_next_fence_status`] the next `vkGetFenceStatus`.
+//! [`hold_next_swapchain_destruction`] holds the next `vkDestroySwapchainKHR`, as a driver can a
+//! lost device's, and [`destroy_lost_swapchains_apart`] has wgpu-hal reckon with that on any
+//! system.
 
 use alloc::vec::Vec;
 use core::{
     cell::Cell,
     ffi::{c_char, c_void, CStr},
     mem, ptr, slice,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
 };
-use std::sync::Mutex;
+use std::{
+    sync::{mpsc, Mutex},
+    thread::{self, ThreadId},
+};
 
 use ash::vk;
 
@@ -37,6 +45,8 @@ pub enum Kind {
     FenceWait,
     /// `vkGetDeviceQueue` (flags 0) or `vkGetDeviceQueue2` (the flags it passes).
     GetQueue { flags: u32 },
+    /// `vkDestroySwapchainKHR`.
+    DestroySwapchain,
     /// `vkDestroyDevice`.
     DestroyDevice,
     /// A point that the test marked with [`mark`].
@@ -47,6 +57,8 @@ pub enum Kind {
 pub struct Call {
     pub name: &'static str,
     pub kind: Kind,
+    /// The calling thread.
+    pub thread: ThreadId,
     /// Whether the calling thread held a test's lock.
     pub locked: bool,
     /// The queue that the call accesses, or a null handle.
@@ -72,6 +84,10 @@ static REAL: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
 static REAL_GET_DEVICE_PROC_ADDR: Mutex<Option<vk::PFN_vkGetDeviceProcAddr>> = Mutex::new(None);
 static IN_QUEUE_COMMAND: AtomicUsize = AtomicUsize::new(0);
 static FAIL_NEXT_SUBMIT: Mutex<Option<vk::Result>> = Mutex::new(None);
+static FAIL_NEXT_FENCE_STATUS: Mutex<Option<vk::Result>> = Mutex::new(None);
+static FAIL_NEXT_PRESENT: Mutex<Option<vk::Result>> = Mutex::new(None);
+static HOLD_NEXT_SWAPCHAIN_DESTRUCTION: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+static DESTROY_LOST_SWAPCHAINS_APART: AtomicBool = AtomicBool::new(false);
 static MOST_AT_ONCE: AtomicUsize = AtomicUsize::new(0);
 
 std::thread_local! {
@@ -99,9 +115,39 @@ pub fn take() -> Recorded {
 }
 
 /// Makes the next `vkQueueSubmit` return `result` without calling the driver, as a submission that
-/// fails does: its fence is not signalled.
+/// fails does: its fence is not signalled. `ERROR_DEVICE_LOST` is returned in the place of the
+/// driver's success, as the submission's fence is in use then.
 pub fn fail_next_submit(result: vk::Result) {
     *FAIL_NEXT_SUBMIT.lock().unwrap() = Some(result);
+}
+
+/// Makes the next `vkQueuePresentKHR` return `result`, if any, in the place of the driver's success.
+pub fn fail_next_present(result: Option<vk::Result>) {
+    *FAIL_NEXT_PRESENT.lock().unwrap() = result;
+}
+
+/// Makes the next `vkGetFenceStatus` return `result`, or cancels that. Whether it was still to
+/// come.
+pub fn fail_next_fence_status(result: Option<vk::Result>) -> bool {
+    mem::replace(&mut *FAIL_NEXT_FENCE_STATUS.lock().unwrap(), result).is_some()
+}
+
+/// Holds the next `vkDestroySwapchainKHR`, once recorded, until the sender drops, or for ten
+/// seconds, so that a test whose own thread is held fails and doesn't hang.
+pub fn hold_next_swapchain_destruction() -> mpsc::Sender<()> {
+    let (release, held) = mpsc::channel();
+    *HOLD_NEXT_SWAPCHAIN_DESTRUCTION.lock().unwrap() = Some(held);
+    release
+}
+
+/// Whether a lost device's swapchain is destroyed on a thread of its own, wherever the test runs:
+/// without this, on Windows alone.
+pub fn destroy_lost_swapchains_apart(apart: bool) {
+    DESTROY_LOST_SWAPCHAINS_APART.store(apart, Ordering::SeqCst);
+}
+
+pub(super) fn destroys_lost_swapchains_apart() -> bool {
+    DESTROY_LOST_SWAPCHAINS_APART.load(Ordering::SeqCst)
 }
 
 /// Records a point of the test, such as the start of a call to wgpu-hal.
@@ -119,6 +165,7 @@ fn record_with_fences(name: &'static str, kind: Kind, queue: vk::Queue, fences: 
     CALLS.lock().unwrap().push(Call {
         name,
         kind,
+        thread: thread::current().id(),
         locked,
         queue,
         in_flight,
@@ -172,12 +219,25 @@ unsafe extern "system" fn queue_submit(
     fence: vk::Fence,
 ) -> vk::Result {
     queue_command("vkQueueSubmit", queue, || {
-        if let Some(result) = FAIL_NEXT_SUBMIT.lock().unwrap().take() {
+        let failure = FAIL_NEXT_SUBMIT.lock().unwrap().take();
+        if let Some(result) = failure.filter(|&result| result != vk::Result::ERROR_DEVICE_LOST) {
             return result;
         }
         // SAFETY: Our caller's arguments, for the real function.
-        unsafe { real::<vk::PFN_vkQueueSubmit>("vkQueueSubmit")(queue, count, submits, fence) }
+        let submitted =
+            unsafe { real::<vk::PFN_vkQueueSubmit>("vkQueueSubmit")(queue, count, submits, fence) };
+        failure
+            .filter(|_| submitted == vk::Result::SUCCESS)
+            .unwrap_or(submitted)
     })
+}
+
+unsafe extern "system" fn get_fence_status(device: vk::Device, fence: vk::Fence) -> vk::Result {
+    if let Some(result) = FAIL_NEXT_FENCE_STATUS.lock().unwrap().take() {
+        return result;
+    }
+    // SAFETY: Our caller's arguments, for the real function.
+    unsafe { real::<vk::PFN_vkGetFenceStatus>("vkGetFenceStatus")(device, fence) }
 }
 
 unsafe extern "system" fn queue_submit2(
@@ -242,8 +302,14 @@ unsafe extern "system" fn queue_present(
     info: *const vk::PresentInfoKHR<'_>,
 ) -> vk::Result {
     let fences = unsafe { present_fences(info) };
-    queue_command_with_fences("vkQueuePresentKHR", queue, fences, || unsafe {
-        real::<vk::PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(queue, info)
+    queue_command_with_fences("vkQueuePresentKHR", queue, fences, || {
+        let failure = FAIL_NEXT_PRESENT.lock().unwrap().take();
+        // SAFETY: Our caller's arguments, for the real function.
+        let presented =
+            unsafe { real::<vk::PFN_vkQueuePresentKHR>("vkQueuePresentKHR")(queue, info) };
+        failure
+            .filter(|_| presented == vk::Result::SUCCESS)
+            .unwrap_or(presented)
     })
 }
 
@@ -394,17 +460,38 @@ unsafe extern "system" fn get_device_queue2(
     }
 }
 
+unsafe extern "system" fn destroy_swapchain(
+    device: vk::Device,
+    swapchain: vk::SwapchainKHR,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    record(
+        "vkDestroySwapchainKHR",
+        Kind::DestroySwapchain,
+        vk::Queue::null(),
+    );
+    let held = HOLD_NEXT_SWAPCHAIN_DESTRUCTION.lock().unwrap().take();
+    if let Some(held) = held {
+        let _ = held.recv_timeout(Duration::from_secs(10));
+    }
+    unsafe {
+        real::<vk::PFN_vkDestroySwapchainKHR>("vkDestroySwapchainKHR")(device, swapchain, allocator)
+    }
+}
+
 unsafe extern "system" fn destroy_device(
     device: vk::Device,
     allocator: *const vk::AllocationCallbacks<'_>,
 ) {
+    unsafe { real::<vk::PFN_vkDestroyDevice>("vkDestroyDevice")(device, allocator) };
+    // Recorded behind the call: a test that sees it may load the next instance, which replaces the
+    // real functions.
     record("vkDestroyDevice", Kind::DestroyDevice, vk::Queue::null());
-    unsafe { real::<vk::PFN_vkDestroyDevice>("vkDestroyDevice")(device, allocator) }
 }
 
 /// The wrapper of the device function `name`, if there is one.
 fn wrapper(name: &CStr) -> Option<(&'static str, *const ())> {
-    let wrappers: [(&'static CStr, *const ()); 19] = [
+    let wrappers: [(&'static CStr, *const ()); 21] = [
         (c"vkQueueSubmit", queue_submit as *const ()),
         (c"vkQueueSubmit2", queue_submit2 as *const ()),
         (c"vkQueueSubmit2KHR", queue_submit2_khr as *const ()),
@@ -436,11 +523,13 @@ fn wrapper(name: &CStr) -> Option<(&'static str, *const ())> {
             set_debug_utils_object_name as *const (),
         ),
         (c"vkDeviceWaitIdle", device_wait_idle as *const ()),
+        (c"vkGetFenceStatus", get_fence_status as *const ()),
         (c"vkWaitForFences", wait_for_fences as *const ()),
         (c"vkWaitSemaphores", wait_semaphores as *const ()),
         (c"vkWaitSemaphoresKHR", wait_semaphores_khr as *const ()),
         (c"vkGetDeviceQueue", get_device_queue as *const ()),
         (c"vkGetDeviceQueue2", get_device_queue2 as *const ()),
+        (c"vkDestroySwapchainKHR", destroy_swapchain as *const ()),
         (c"vkDestroyDevice", destroy_device as *const ()),
     ];
     wrappers

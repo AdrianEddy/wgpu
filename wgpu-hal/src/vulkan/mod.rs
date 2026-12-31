@@ -59,6 +59,7 @@ use core::{
     marker::PhantomData,
     mem,
     num::NonZeroU32,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use arrayvec::ArrayVec;
@@ -728,6 +729,10 @@ struct DeviceShared {
     /// swapchain's teardown waits on its presents' fences instead of for the queue to become
     /// idle, and swapchains can be created with a present scaling.
     swapchain_maintenance1: bool,
+    /// Whether a queue command or a wait has reported the device lost ([`Self::noting_loss`]).
+    lost: AtomicBool,
+    /// The fences of the questions whether the device is alive ([`Self::ask`]), each submitted.
+    questions: Mutex<Vec<vk::Fence>>,
     extension_fns: DeviceExtensionFunctions,
     vendor_id: u32,
     pipeline_cache_validation_key: [u8; 16],
@@ -774,6 +779,84 @@ impl DeviceShared {
         f()
     }
 
+    /// The driver's `result`, a loss that it tells of remembered in [`Self::lost`].
+    fn noting_loss<T>(&self, result: Result<T, vk::Result>) -> Result<T, vk::Result> {
+        if let Err(vk::Result::ERROR_DEVICE_LOST) = result {
+            self.lost.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// As [`Self::noting_loss`], for a result in wgpu-hal's terms.
+    fn noting_device_error<T>(
+        &self,
+        result: Result<T, crate::DeviceError>,
+    ) -> Result<T, crate::DeviceError> {
+        if let Err(crate::DeviceError::Lost) = result {
+            self.lost.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Asks the driver whether the device is alive ([`Self::ask`]), and remembers a loss. Any other
+    /// failure leaves it open, and the device goes on being used.
+    ///
+    /// # Safety
+    ///
+    /// `raw_queue` is the device's.
+    unsafe fn look_for_a_loss(&self) {
+        if self.lost.load(Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: Our caller's contract.
+        if let Err(error) = self.noting_loss(unsafe { self.ask() }) {
+            log::info!("Asked whether the device is alive: {error}");
+        }
+    }
+
+    /// The question whether the device is alive: a submission that signals a fence and does nothing
+    /// else. An application that has submitted nothing since a loss is told of it by no other
+    /// call: the fences and semaphores of what completed before stay signaled.
+    ///
+    /// The fence isn't waited for: it signals behind everything else on the queue, which may wait
+    /// for a later submission. The next question takes one that has signaled, or another one.
+    ///
+    /// # Safety
+    ///
+    /// `raw_queue` is the device's.
+    unsafe fn ask(&self) -> Result<(), vk::Result> {
+        let mut questions = self.questions.lock();
+        let mut signaled = None;
+        for (nth, &fence) in questions.iter().enumerate() {
+            // SAFETY: The device's own fence.
+            if unsafe { self.raw.get_fence_status(fence) }? {
+                signaled = Some(nth);
+                break;
+            }
+        }
+        let fence = match signaled {
+            Some(nth) => {
+                // SAFETY: Signaled, so no queue operation uses it.
+                unsafe { self.raw.reset_fences(&[questions[nth]]) }?;
+                questions.swap_remove(nth)
+            }
+            // SAFETY: A valid create info.
+            None => unsafe { self.raw.create_fence(&vk::FenceCreateInfo::default(), None) }?,
+        };
+        // SAFETY: The device's own queue, held, and its own fence, which no queue operation uses.
+        let asked = self.with_queue_lock(|| unsafe {
+            self.raw
+                .queue_submit(self.raw_queue, &[vk::SubmitInfo::default()], fence)
+        });
+        match asked {
+            // Of a submission that reports the loss, the fence is in use as of any other.
+            Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => questions.push(fence),
+            // SAFETY: Not submitted.
+            Err(_) => unsafe { self.raw.destroy_fence(fence, None) },
+        }
+        asked
+    }
+
     /// Takes the queue lock, with the queue's scope, until the guard drops.
     fn lock_queue(&self) -> Option<QueueLockGuard<'_>> {
         let lock: &dyn QueueLock = self.queue_lock.as_deref()?;
@@ -796,6 +879,27 @@ impl Drop for DeviceShared {
             self.raw
                 .destroy_descriptor_set_layout(self.empty_descriptor_set_layout, None)
         };
+        let questions = mem::take(&mut *self.questions.lock());
+        for fence in questions {
+            // A lost device's wait is to end in finite time. It isn't left to the driver how long
+            // that is, as the thread may be the application's event loop.
+            let timeout_ns = match self.lost.load(Ordering::Relaxed) {
+                true => 1_000_000_000,
+                false => u64::MAX,
+            };
+            // SAFETY: The device's own fence, submitted.
+            let waited = unsafe { self.raw.wait_for_fences(&[fence], true, timeout_ns) };
+            if let Err(error) = self.noting_loss(waited) {
+                if error != vk::Result::ERROR_DEVICE_LOST {
+                    // It may be in use, so it stays, and with it what it is a child of.
+                    log::warn!("A device is left undestroyed, as it may be in use: {error}");
+                    mem::forget((Arc::clone(&self.instance), self.drop_guard.take()));
+                    return;
+                }
+            }
+            // SAFETY: No queue operation uses it any more.
+            unsafe { self.raw.destroy_fence(fence, None) };
+        }
         if self.drop_guard.is_none() {
             unsafe { self.raw.destroy_device(None) };
         }
@@ -1318,9 +1422,7 @@ impl<T> ResourceIdentityFactory<T> {
 
         #[cfg(target_has_atomic = "64")]
         ResourceIdentity {
-            id: self
-                .next_id
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
             _phantom: PhantomData,
         }
     }
@@ -1745,6 +1847,10 @@ impl crate::Queue for Queue {
         surface_textures: &[&SurfaceTexture],
         (signal_fence, signal_value): (&Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
+        // The driver may take it all the same, though another call of its has told of the loss.
+        if self.device.lost.load(Ordering::Relaxed) {
+            return Err(get_lost_err());
+        }
         let mut fence_raw = vk::Fence::null();
 
         let mut wait_semaphores = SemaphoreList::new(SemaphoreListMode::Wait);
@@ -1822,7 +1928,8 @@ impl crate::Queue for Queue {
         signal_semaphores.push_signal(SemaphoreType::Binary(semaphore_state.signal));
 
         // We need to signal our wgpu::Fence if we have one, this adds it to the signal list.
-        signal_fence.maintain(&self.device.raw)?;
+        self.device
+            .noting_device_error(signal_fence.maintain(&self.device.raw))?;
         // A pool's fence goes into `active` only once `vkQueueSubmit` has returned: the submission
         // needs it externally synchronized, so `get_latest` must not read its status before. Until
         // then it is in neither list, which also keeps `maintain` from resetting it.
@@ -1870,11 +1977,11 @@ impl crate::Queue for Queue {
         profiling::scope!("vkQueueSubmit");
         let result = self
             .device
-            .with_queue_lock(|| unsafe {
+            .noting_loss(self.device.with_queue_lock(|| unsafe {
                 self.device
                     .raw
                     .queue_submit(self.raw, &[vk_info], fence_raw)
-            })
+            }))
             .map_err(map_host_device_oom_and_lost_err);
         if let Some(pool) = fence_pool {
             let mut pool = pool.write();
@@ -1911,7 +2018,10 @@ impl crate::Queue for Queue {
 
     unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
         self.device
-            .with_queue_lock(|| unsafe { self.device.raw.queue_wait_idle(self.raw) })
+            .noting_loss(
+                self.device
+                    .with_queue_lock(|| unsafe { self.device.raw.queue_wait_idle(self.raw) }),
+            )
             .map_err(map_host_device_oom_and_lost_err)
     }
 }

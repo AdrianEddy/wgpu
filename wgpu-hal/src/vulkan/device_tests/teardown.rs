@@ -85,7 +85,7 @@ fn check_teardowns(calls: &[call_log::Call], queue: ash::vk::Queue, present_fenc
                 "a teardown did not wait on its last present's fence: {teardown:#?}"
             );
             assert!(
-                !teardown.iter().any(|call| call.kind == Kind::Queue),
+                !teardown.iter().any(super::is_teardown_command),
                 "a teardown made a queue command: {teardown:#?}"
             );
         } else {

@@ -96,7 +96,7 @@ fn the_teardown_waits_on_its_presents_fences_without_the_lock() {
 
             let teardown = &calls[teardowns[0].clone()];
             assert!(
-                !teardown.iter().any(|call| call.kind == Kind::Queue),
+                !teardown.iter().any(super::is_teardown_command),
                 "the teardown made a queue command: {teardown:#?}"
             );
             let waits = teardown
@@ -119,7 +119,7 @@ fn the_teardown_waits_on_its_presents_fences_without_the_lock() {
             assert!(
                 !teardown
                     .iter()
-                    .any(|call| matches!(call.kind, Kind::Queue | Kind::FenceWait)),
+                    .any(|call| super::is_teardown_command(call) || call.kind == Kind::FenceWait),
                 "a teardown with no present waited: {teardown:#?}"
             );
             super::check_destroyed(&calls);
@@ -341,5 +341,58 @@ fn each_device_takes_the_swapchain_maintenance_extension_its_instance_allows() {
         assert_eq!(enabled, expected.into_iter().collect::<Vec<_>>());
         assert_eq!(device.presents_signal_fences(), expected.is_some());
         drop((queue, device));
+    }
+}
+
+/// A present whose fences tell of the device's loss answers with it, whatever the driver says of the
+/// present itself.
+#[cfg(not(feature = "device_lost_panic"))]
+#[test]
+fn a_present_answers_with_the_loss_that_its_fences_tell_of() {
+    let _one = super::ONE_AT_A_TIME.lock().unwrap();
+    for answer in [
+        None,
+        Some(vk::Result::ERROR_OUT_OF_DATE_KHR),
+        Some(vk::Result::ERROR_SURFACE_LOST_KHR),
+    ] {
+        let Some((instance, surface)) = super::headless_instance(wgt::InstanceFlags::empty())
+        else {
+            return;
+        };
+        for (exposed, caps) in super::adapters(&instance, &surface) {
+            let (device, queue) = super::open(&exposed.adapter);
+            if !device.presents_signal_fences() {
+                std::println!("skipped {:?}: presents signal no fences", exposed.info.name);
+                continue;
+            }
+            let config = super::config(&caps);
+            call_log::take();
+            // SAFETY: Each call meets wgpu-hal's requirements: every submission completes before the
+            // surface is unconfigured. The device isn't really lost, so what runs on it is valid.
+            unsafe {
+                let fence = device.create_fence().unwrap();
+                surface.configure(&device, &config).unwrap();
+                super::present_frame(&device, &queue, &surface, &fence, 1);
+                let acquired = surface
+                    .acquire_texture(Some(Duration::from_secs(1)), &fence)
+                    .unwrap();
+                super::submit_for_present(&device, &queue, &acquired.texture, &fence, 2);
+                call_log::fail_next_fence_status(Some(vk::Result::ERROR_DEVICE_LOST));
+                call_log::fail_next_present(answer);
+                let presented = queue.present(&surface, acquired.texture, &[]);
+                assert!(!call_log::fail_next_fence_status(None), "nobody asked");
+                assert!(
+                    matches!(
+                        presented,
+                        Err(crate::SurfaceError::Device(crate::DeviceError::Lost))
+                    ),
+                    "{answer:?}: {presented:?}"
+                );
+                surface.unconfigure(&device);
+                device.destroy_fence(fence);
+            }
+            drop((queue, device));
+            super::wait_for_the_devices_end();
+        }
     }
 }

@@ -82,7 +82,8 @@ fn queue_commands_wait_for_the_lock_handed_out_and_present_fence_waits_do_not() 
             blocked_by_the_lock(&queue, || {
                 queue.present(&surface, acquired.texture, &[]).unwrap()
             });
-            if device.presents_signal_fences() {
+            // On Windows it asks under the lock whether the device is lost.
+            if device.presents_signal_fences() && !cfg!(windows) {
                 not_blocked_by_the_lock(&queue, || surface.unconfigure(&device));
             } else {
                 blocked_by_the_lock(&queue, || surface.unconfigure(&device));
