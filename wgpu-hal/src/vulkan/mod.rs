@@ -197,6 +197,8 @@ pub struct InstanceShared {
     entry: ash::Entry,
     has_nv_optimus: bool,
     android_sdk_version: u32,
+    /// Whether the instance stays when this is dropped ([`DeviceShared::set_lost`]).
+    stays: AtomicBool,
     /// The Vulkan version the instance was created for: its `VkApplicationInfo::apiVersion`
     /// (1.0 for none or 0). A physical device may use the functionality of a core version only up
     /// to the lower of this and its own ([`Self::effective_device_version`]).
@@ -230,6 +232,7 @@ impl fmt::Debug for InstanceShared {
             entry: _,
             has_nv_optimus,
             android_sdk_version,
+            stays,
             instance_api_version,
             swapchain_kind,
             #[cfg(windows)]
@@ -242,6 +245,7 @@ impl fmt::Debug for InstanceShared {
             .field("memory_budget_thresholds", memory_budget_thresholds)
             .field("has_nv_optimus", has_nv_optimus)
             .field("android_sdk_version", android_sdk_version)
+            .field("stays", stays)
             .field("instance_api_version", instance_api_version)
             .field("swapchain_kind", swapchain_kind)
             .finish_non_exhaustive()
@@ -779,10 +783,23 @@ impl DeviceShared {
         f()
     }
 
+    /// Remembers that the device is lost.
+    ///
+    /// With AMD's driver for Windows its instance stays, too, when the last reference to it goes:
+    /// behind a restart of the driver, `vkDestroyInstance` ends the process there, with an access
+    /// violation in a lock that the driver has taken down already (32.0.21042.62, a Radeon
+    /// integrated in a Ryzen 9 9950X: 17 of 17 restarts).
+    fn set_lost(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+        if cfg!(windows) && self.vendor_id == crate::auxil::db::amd::VENDOR {
+            self.instance.stays.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// The driver's `result`, a loss that it tells of remembered in [`Self::lost`].
     fn noting_loss<T>(&self, result: Result<T, vk::Result>) -> Result<T, vk::Result> {
         if let Err(vk::Result::ERROR_DEVICE_LOST) = result {
-            self.lost.store(true, Ordering::Relaxed);
+            self.set_lost();
         }
         result
     }
@@ -793,7 +810,7 @@ impl DeviceShared {
         result: Result<T, crate::DeviceError>,
     ) -> Result<T, crate::DeviceError> {
         if let Err(crate::DeviceError::Lost) = result {
-            self.lost.store(true, Ordering::Relaxed);
+            self.set_lost();
         }
         result
     }

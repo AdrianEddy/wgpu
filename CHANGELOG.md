@@ -200,6 +200,7 @@ See [#10196](https://github.com/gfx-rs/wgpu/issues/10196). By @AdrianEddy.
 - On an instance whose swapchains are DXGI's, configuring a surface refuses a device created without timeline semaphores, `VK_KHR_external_memory_win32` or `VK_KHR_external_semaphore_win32` with `SurfaceError::Other`, naming what it lacks, before it releases the configured swapchain. Such a device, from `Adapter::device_from_raw`, failed after the release. By @AdrianEddy.
 - On a device without timeline semaphores, `Device::wait` for the value of a submission that failed returns `DeviceError::Lost`, as no fence will signal it. It panicked as a usage error. By @AdrianEddy.
 - On Windows, a lost device's swapchain is now destroyed on a thread of its own. Intel's driver may never return from destroying one once it was restarted, which blocked the application's thread for good where it dropped, configured or unconfigured the surface, and every thread that used the lost device meanwhile. Until the driver returns, a new swapchain for the same window stands beside the old one, which another device's driver may refuse. By @AdrianEddy.
+- On Windows, the instance of a lost device of AMD's driver now stays when the last reference to it goes, as the driver ended the process in `vkDestroyInstance` once it was restarted. By @AdrianEddy.
 
 #### Metal
 

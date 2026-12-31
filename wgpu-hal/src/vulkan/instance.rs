@@ -4,6 +4,7 @@ use core::{
     marker::PhantomData,
     slice,
     str::FromStr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use std::thread;
 
@@ -549,6 +550,7 @@ impl super::Instance {
                 has_nv_optimus,
                 instance_api_version,
                 android_sdk_version,
+                stays: AtomicBool::new(false),
                 swapchain_kind,
                 #[cfg(windows)]
                 dxgi_instance,
@@ -1197,7 +1199,9 @@ impl Drop for super::InstanceShared {
                 du.extension
                     .destroy_debug_utils_messenger(du.messenger, None);
             });
-            if self.drop_guard.is_none() {
+            if self.stays.load(Ordering::Relaxed) {
+                log::info!("A lost device's instance stays: its driver can't destroy it");
+            } else if self.drop_guard.is_none() {
                 self.raw.destroy_instance(None);
             }
         }
