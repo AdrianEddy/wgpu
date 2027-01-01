@@ -279,6 +279,10 @@ pub struct Device {
     /// using ref-counted references for internal access.
     pub(crate) valid: AtomicBool,
 
+    /// Whether the device was lost ([`Device::lose`]), and not destroyed by its owner, which
+    /// makes it invalid as well.
+    lost: AtomicBool,
+
     /// Closure to be called on "lose the device". [`Device::lose`] queues it for delivery, and
     /// so does `maintain` once the device has been destroyed and its queue is empty.
     ///
@@ -355,6 +359,7 @@ const _: () = {
             fence,
             snatchable_lock,
             valid,
+            lost,
             device_lost_closure,
             error_sink,
             trackers,
@@ -388,6 +393,7 @@ const _: () = {
         _check_bound(fence);
         _check_bound(snatchable_lock);
         _check_bound(valid);
+        _check_bound(lost);
         _check_bound(device_lost_closure);
         _check_bound(error_sink);
         _check_bound(trackers);
@@ -731,6 +737,7 @@ impl Device {
                 fence: ManuallyDrop::new(fence),
                 snatchable_lock: unsafe { SnatchLock::new(rank::DEVICE_SNATCHABLE_LOCK) },
                 valid: AtomicBool::new(true),
+                lost: AtomicBool::new(false),
                 device_lost_closure: wgpu_sync::Mutex::new(None),
                 error_sink: ErrorSink::new(),
                 trackers: Mutex::new(
@@ -1027,7 +1034,13 @@ impl Device {
         let _scope = CallbackScope::new(self.pending_callbacks());
         let (user_closures, result) = self.poll_and_return_closures(poll_type);
         self.pending_callbacks().defer(user_closures);
-        result
+        // The backend's fence tells of a lost device only where the driver lost it, and not on
+        // every backend. One that was given up, for lack of memory say, runs on as far as the
+        // fence goes, and accepts no more work.
+        match result {
+            Ok(_) if self.lost.load(Ordering::Acquire) => Err(DeviceError::Lost.into()),
+            result => result,
+        }
     }
 
     /// Poll the device, returning any `UserClosures` that need to be executed.
@@ -5851,6 +5864,7 @@ impl Device {
 
         // Mark the device explicitly as invalid. This is checked in various
         // places to prevent new work from being submitted.
+        self.lost.store(true, Ordering::Release);
         let was_valid = self.valid.swap(false, Ordering::AcqRel);
 
         if was_valid {

@@ -356,8 +356,13 @@ pub enum PollError {
     WrongSubmissionIndex(u64, u64),
     /// The backend doesn't support synchronously waiting.
     CantWait,
-    /// The device was found lost while polling: the backend reported it while waiting, or while
-    /// reading the queue's progress. The device lost callback tells why.
+    /// The device is lost: it was before, or the backend reported it while waiting or while
+    /// reading the queue's progress. The device lost callback tells why. Destroying a device
+    /// does not by itself make it lost in this sense.
+    ///
+    /// After [`PollType::Poll`] this does not say that the GPU has finished what was submitted
+    /// before the loss. While it has not, a [`PollType::Wait`] with a timeout of zero returns
+    /// [`PollError::Timeout`], and this once it has.
     DeviceLost,
 }
 

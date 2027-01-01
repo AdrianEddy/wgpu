@@ -233,7 +233,8 @@ impl GPUBuffer {
 
     {
       let callback = Box::new(move |status| {
-        sender.send(status).unwrap();
+        // Nobody waits for it any more after a failed poll.
+        let _ = sender.send(status);
       });
 
       self.wgpu_buffer.map_async(
@@ -269,13 +270,15 @@ impl GPUBuffer {
     let done_ = done.clone();
     let device_poll_fut = async move {
       while !*done.borrow() {
-        {
-          self
-            .wgpu_device
-            .poll(wgpu_types::PollType::wait_indefinitely())
-            .unwrap();
-        }
+        let polled = self
+          .wgpu_device
+          .poll(wgpu_types::PollType::wait_indefinitely());
         tokio::time::sleep(Duration::from_millis(10)).await;
+        // A poll that finds the device lost has still run the callbacks of
+        // what is done.
+        if !*done.borrow() {
+          polled.map_err(|e| BufferError::Aborted(e.to_string()))?;
+        }
       }
       Ok::<(), BufferError>(())
     };

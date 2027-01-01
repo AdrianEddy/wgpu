@@ -162,3 +162,38 @@ fn device_lost_callback_of_a_submission_whose_transition_pass_fails() {
 
     assert!(lost.load(Relaxed));
 }
+
+/// A device that is given up for lack of memory runs on as far as its fence goes. Each poll says
+/// that it is lost all the same, and polls of a destroyed device succeed.
+#[test]
+fn a_poll_tells_of_a_device_that_was_given_up() {
+    let poll_types = [
+        wgpu::PollType::Poll,
+        wgpu::PollType::wait_indefinitely(),
+        wgpu::PollType::Poll,
+    ];
+    let (_instance, device, queue) = noop();
+    queue.submit([]);
+    for poll_type in poll_types.clone() {
+        device.poll(poll_type).unwrap();
+    }
+    let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    fail_next(
+        &device,
+        DeviceOperation::Submit,
+        wgpu_hal::DeviceError::OutOfMemory,
+    );
+    queue.submit([]);
+    assert!(pollster::block_on(scope.pop()).is_some());
+    for poll_type in poll_types.clone() {
+        let told = device.poll(poll_type);
+        assert!(matches!(told, Err(wgpu::PollError::DeviceLost)), "{told:?}");
+    }
+
+    let (_instance, device, queue) = noop();
+    queue.submit([]);
+    device.destroy();
+    for poll_type in poll_types {
+        device.poll(poll_type).unwrap();
+    }
+}

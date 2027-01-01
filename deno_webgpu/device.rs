@@ -794,10 +794,10 @@ impl GPUDevice {
   }
   #[fast]
   fn stop_capture(&self) {
-    self
+    // The capture ends on a lost device too.
+    let _ = self
       .wgpu_device
-      .poll(wgpu_types::PollType::wait_indefinitely())
-      .unwrap();
+      .poll(wgpu_types::PollType::wait_indefinitely());
     unsafe { self.wgpu_device.stop_graphics_debugger_capture() };
   }
 }
